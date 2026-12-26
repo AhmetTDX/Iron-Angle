@@ -2,7 +2,8 @@ use std::env;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let mut bind_addr = String::from("0.0.0.0:7777");
+    let default_port = env::var("PORT").unwrap_or_else(|_| "7777".to_string());
+    let mut bind_addr = format!("0.0.0.0:{default_port}");
     let mut args = env::args().skip(1);
 
     while let Some(arg) = args.next() {
