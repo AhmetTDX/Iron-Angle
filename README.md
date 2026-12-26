@@ -10,7 +10,7 @@
   - **Oto-Sektirme (`64°+`):** Sıyırma açılarında mermi kıvılcımlarla fiziksel olarak seker; siper köşelerinden *sidescraping* ve duvarlardan `66°+` sekme atışları yapılabilir.
 - **Oyun Modları:** **1v1 Düello**, **2v2 Takım** (takım seçimi + dost ateşi koruması), **Herkes Tek (FFA)** (6 kişiye kadar canlı skor tablosu ve son kalan kazanır).
 - **Online Çok Oyunculu (UDP + TCP):**
-  - `7777` portunda aynı anda hem **yerel UDP** (ücretsiz **playit.gg** UDP tünelleriyle tam uyumlu) hem **TCP WebSocket** desteği.
+  - `7777` portunda aynı anda hem **yerel UDP** hem **TCP WebSocket** desteği.
   - 6 haneli oda kodu ile **Oda Kur** / **Odaya Katıl**, boş slotları botla doldurma (`Kolay / Orta / Zor`), maç ortası bağlantı kopmasında bota devir.
 - **2.5D GPUI Masaüstü İstemcisi:**
   - DirectX 11 tabanlı 2.5D derinlikli siperler, palet izleri, kıvılcım/duman efektleri, canlı **Zırh Açı Radarı**, izleyici kamerası (`Q`/`E`), tam ekran (`F11`) ve kopyala/yapıştır destekli Türkçe lobi.

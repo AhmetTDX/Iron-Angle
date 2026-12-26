@@ -32,7 +32,6 @@ async fn main() -> anyhow::Result<()> {
     println!("  Yerel UDP      : {}", handle.local_udp_addr());
     println!("  Yerel WS URL   : {}", handle.local_ws_url());
     println!("  LAN paylaşım   : {}", handle.share_addr());
-    println!("  playit.gg UDP  : 127.0.0.1:{} -> playit.gg UDP tüneli", handle.local_addr().port());
     println!("Kapatmak için Ctrl+C tuşlarına basın.");
 
     tokio::signal::ctrl_c().await?;

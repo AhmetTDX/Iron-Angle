@@ -10,8 +10,8 @@ use game_core::config::{arena_for_mode, FIXED_DT, SHELL_SPEC, TANK_SPEC};
 use game_core::engine::{GameSimulation, ParticipantSpec};
 use game_core::math::deg_to_rad;
 use game_core::protocol::{
-    ArmorFace, ClientMessage, CombatEvent, GameMode, MatchPhase, PlayerInput, RoomConfig,
-    ServerMessage, Team, Winner,
+    ArmorFace, ClientMessage, CombatEvent, GameMode, MatchPhase, Nation, PlayerInput, RoomConfig,
+    ServerMessage, TankModel, TankModelId, Team, Winner,
 };
 
 fn p(id: &str, name: &str, team: Team, is_bot: bool) -> ParticipantSpec {
@@ -19,38 +19,76 @@ fn p(id: &str, name: &str, team: Team, is_bot: bool) -> ParticipantSpec {
         id: id.to_string(),
         name: name.to_string(),
         team,
+        tank_model: TankModelId::TrAltay,
         is_bot,
+        difficulty: None,
+    }
+}
+
+#[test]
+fn all_30_tanks_5_nations_6_tiers_and_altay_default() {
+    assert_eq!(Nation::ALL.len(), 5);
+    assert_eq!(TankModelId::ALL.len(), 30);
+    assert_eq!(TankModelId::default(), TankModelId::TrAltay);
+    assert_eq!(TANK_SPEC.id, TankModelId::TrAltay);
+    assert_eq!(TANK_SPEC.name, "Altay");
+    assert_eq!(TANK_SPEC.max_hp, 1780);
+    assert_eq!(TANK_SPEC.penetration, 240.0);
+    assert_eq!(TANK_SPEC.damage, 345);
+
+    for nation in Nation::ALL {
+        let tanks = nation.tanks();
+        assert_eq!(tanks.len(), 6);
+        for (i, id) in tanks.iter().enumerate() {
+            let spec = id.spec();
+            assert_eq!(spec.id, *id);
+            assert_eq!(spec.nation, nation);
+            assert_eq!(spec.tier, (i + 1) as u8);
+            assert!(spec.max_hp > 0);
+            assert!(spec.armor_front > spec.armor_side && spec.armor_side > spec.armor_rear);
+            assert!(spec.hull_turn_speed > 0.0 && spec.turret_turn_speed > 0.0);
+            let expected_cost = match spec.tier {
+                1 => 0,
+                2 => 1500,
+                3 => 4000,
+                4 => 9000,
+                5 => 18000,
+                6 => 35000,
+                _ => unreachable!(),
+            };
+            assert_eq!(spec.unlock_cost, expected_cost);
+        }
     }
 }
 
 #[test]
 fn ballistics_flat_pen_38deg_bounce_65deg_auto_ricochet_and_rear_crit() {
-    // 1. Flat 0-deg front hit: 105mm effective vs 128mm pen -> Penetration (240 dmg)
-    let flat = evaluate_armor_impact(ArmorFace::Front, 0.0, SHELL_SPEC.base_pen);
+    // 1. Flat 0-deg front hit on Altay: 235mm effective vs 240mm pen -> Penetration (345 dmg)
+    let flat = evaluate_armor_impact(ArmorFace::Front, 0.0, TANK_SPEC.penetration);
     assert_eq!(flat.outcome, ImpactOutcome::Penetration);
     assert!(!flat.bounces_off);
-    assert_eq!(flat.damage, 240);
+    assert_eq!(flat.damage, 345);
     assert!(!flat.is_crit);
-    assert!((flat.effective_armor - 105.0).abs() < 0.01);
+    assert!((flat.effective_armor - 235.0).abs() < 0.01);
 
-    // 2. 38-deg angled front hit: 105 / cos(38°) ~= 133.25mm > 128mm pen -> Ricochet!
-    let angled = evaluate_armor_impact(ArmorFace::Front, 38.0, SHELL_SPEC.base_pen);
+    // 2. 35-deg angled front hit: 235 / cos(35°) ~= 286.9mm > 240mm pen -> Ricochet!
+    let angled = evaluate_armor_impact(ArmorFace::Front, 35.0, TANK_SPEC.penetration);
     assert_eq!(angled.outcome, ImpactOutcome::Ricochet);
     assert!(angled.bounces_off);
     assert_eq!(angled.damage, 0);
-    assert!(angled.effective_armor > 132.0 && angled.effective_armor < 134.5);
+    assert!(angled.effective_armor > 285.0 && angled.effective_armor < 289.0);
 
-    // 3. 65-deg auto-ricochet even against thin 32mm rear armor!
-    let auto = evaluate_armor_impact(ArmorFace::Rear, 65.0, SHELL_SPEC.base_pen);
+    // 3. 65-deg auto-ricochet even against thin 60mm rear armor!
+    let auto = evaluate_armor_impact(ArmorFace::Rear, 65.0, TANK_SPEC.penetration);
     assert_eq!(auto.outcome, ImpactOutcome::AutoRicochet);
     assert!(auto.bounces_off);
     assert_eq!(auto.damage, 0);
 
-    // 4. Flat rear hit -> 1.25x crit = 300 dmg
-    let rear = evaluate_armor_impact(ArmorFace::Rear, 5.0, SHELL_SPEC.base_pen);
+    // 4. Flat rear hit -> 1.25x crit = round(345 * 1.25) = 431 dmg
+    let rear = evaluate_armor_impact(ArmorFace::Rear, 5.0, TANK_SPEC.penetration);
     assert_eq!(rear.outcome, ImpactOutcome::Penetration);
     assert!(rear.is_crit);
-    assert_eq!(rear.damage, 300);
+    assert_eq!(rear.damage, 431);
 }
 
 #[test]
@@ -107,13 +145,16 @@ fn sim_1v1_flat_pen_vs_angled_front_bounce_and_auto_ricochet() {
             {
                 assert_eq!(target_id, "p2");
                 assert_eq!(face, ArmorFace::Front);
-                assert_eq!(damage, 240);
+                assert_eq!(damage, TANK_SPEC.damage);
                 saw_pen = true;
             }
         }
     }
     assert!(saw_pen, "Flat front shot should penetrate");
-    assert_eq!(sim.tank_by_id("p2").unwrap().hp, TANK_SPEC.max_hp - 240);
+    assert_eq!(
+        sim.tank_by_id("p2").unwrap().hp,
+        TANK_SPEC.max_hp - TANK_SPEC.damage
+    );
 
     // Case B: 38-deg diamond-angled front glacis bounces!
     // Front center of target at (460, 550) with hull_angle = PI - 38 deg is at y = 550 + 38*sin(38°) ~= 573.4
@@ -515,6 +556,7 @@ fn protocol_json_roundtrip() {
     let msg = ClientMessage::CreateRoom {
         player_name: "Komutan".to_string(),
         config: RoomConfig::for_mode(GameMode::TwoVsTwo),
+        tank_model: TankModel::DeLeopard1A5,
     };
     let json = serde_json::to_string(&msg).unwrap();
     let decoded: ClientMessage = serde_json::from_str(&json).unwrap();
@@ -522,10 +564,12 @@ fn protocol_json_roundtrip() {
         ClientMessage::CreateRoom {
             player_name,
             config,
+            tank_model,
         } => {
             assert_eq!(player_name, "Komutan");
             assert_eq!(config.mode, GameMode::TwoVsTwo);
             assert_eq!(config.max_players, 4);
+            assert_eq!(tank_model, TankModel::DeLeopard1A5);
         }
         _ => panic!("Wrong variant"),
     }

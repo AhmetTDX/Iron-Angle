@@ -4,11 +4,15 @@ use std::f32::consts::TAU;
 use std::rc::Rc;
 use std::sync::Arc;
 
+#[path = "tank_models_25d.rs"]
+mod tank_models_25d;
+
 use game_core::ballistics::{ImpactOutcome, ShotPreview};
-use game_core::config::{ArenaConfig, Obstacle, ObstacleKind, TANK_SPEC};
+use game_core::config::{ArenaConfig, ArenaTheme, Obstacle, ObstacleKind, TreeProp, TANK_SPEC};
 use game_core::math::{clamp, lerp};
 use game_core::protocol::{
-    CombatEvent, ShellSnapshot, TankSnapshot, Team, WorldSnapshot,
+    CombatEvent, DropItemKind, GameMode, MineSnapshot, Nation, ShellSnapshot, SpecialShellKind,
+    SupplyDropSnapshot, TankModel, TankSnapshot, TankVisualStyle, Team, WorldSnapshot,
 };
 use gpui::{
     canvas, fill, font, hsla, point, px, quad, size, transparent_black, App, BorderStyle, Bounds,
@@ -416,6 +420,75 @@ impl VfxState {
                         19.0,
                     );
                 }
+                CombatEvent::DropSpawned { x, y, item } => {
+                    self.add_float_text(
+                        *x,
+                        *y - 26.0,
+                        format!("DROP: {}", item.label_tr()),
+                        hex_hsla(0xfbbf24, 1.0),
+                        14.0,
+                    );
+                }
+                CombatEvent::DropPickedUp { x, y, item, .. } => {
+                    let col = match item {
+                        DropItemKind::HighPenShell => hex_hsla(0xfbbf24, 1.0),
+                        DropItemKind::RicochetShell => hex_hsla(0x22d3ee, 1.0),
+                        DropItemKind::TripleShot => hex_hsla(0xf43f5e, 1.0),
+                        DropItemKind::StealthMine => hex_hsla(0xf87171, 1.0),
+                        DropItemKind::Repair => hex_hsla(0x4ade80, 1.0),
+                        DropItemKind::Nitro => hex_hsla(0x38bdf8, 1.0),
+                    };
+                    self.add_float_text(*x, *y - 24.0, item.label_tr().to_string(), col, 15.0);
+                    self.flashes.push(RingFlash {
+                        x: *x,
+                        y: *y,
+                        r: 10.0,
+                        max_r: 42.0,
+                        color: col,
+                        life: 0.28,
+                        max_life: 0.28,
+                    });
+                }
+                CombatEvent::MinePlanted { tank_id, x, y } => {
+                    if local_player_id == Some(tank_id.as_str()) {
+                        self.add_float_text(
+                            *x,
+                            *y - 18.0,
+                            "MAYIN YERLEŞTİRİLDİ".to_string(),
+                            hex_hsla(0xf87171, 0.95),
+                            12.5,
+                        );
+                    }
+                }
+                CombatEvent::MineDetonated { x, y, damage, .. } => {
+                    self.spawn_explosion(*x, *y);
+                    camera.shake = camera.shake.max(18.0);
+                    self.add_float_text(
+                        *x,
+                        *y - 28.0,
+                        format!("MAYIN! -{}", damage),
+                        hex_hsla(0xf97316, 1.0),
+                        17.0,
+                    );
+                }
+                CombatEvent::NitroActivated { x, y, .. } => {
+                    self.flashes.push(RingFlash {
+                        x: *x,
+                        y: *y,
+                        r: 10.0,
+                        max_r: 38.0,
+                        color: hex_hsla(0x38bdf8, 1.0),
+                        life: 0.25,
+                        max_life: 0.25,
+                    });
+                    self.add_float_text(
+                        *x,
+                        *y - 22.0,
+                        "NİTRO!".to_string(),
+                        hex_hsla(0x67e8f9, 1.0),
+                        14.0,
+                    );
+                }
                 CombatEvent::RoundOver { .. } => {}
             }
         }
@@ -509,6 +582,23 @@ impl VfxState {
                 } else {
                     ParticleKind::Smoke
                 },
+            });
+        }
+        // Discarding APFSDS sabot petals peeling away outward from the muzzle!
+        for &petal_off in &[-0.24_f32, 0.24_f32, 0.06_f32] {
+            let a = angle + petal_off;
+            let spd = 290.0 + self.next_f32() * 90.0;
+            self.push_particle(Particle {
+                x: x + angle.cos() * 8.0,
+                y: y + angle.sin() * 8.0,
+                vx: a.cos() * spd,
+                vy: a.sin() * spd,
+                drag: 3.8,
+                r: 2.2,
+                color: hex_hsla(0xe2e8f0, 0.92),
+                life: 0.28,
+                max_life: 0.30,
+                kind: ParticleKind::Spark,
             });
         }
     }
@@ -757,6 +847,29 @@ pub fn render_arena_canvas(
             // 2. Ground decals (single batched tread PathBuilder + GPU-quad scorches)
             painter.draw_decals(window, &vfx);
 
+            // 2.5 Stealth Mines (visible only to owner & allies) & Supply Drop Crates
+            let local_team = data
+                .local_player_id
+                .as_deref()
+                .and_then(|id| data.snapshot.tanks.iter().find(|t| t.id == id))
+                .map(|t| t.team);
+            for mine in &data.snapshot.mines {
+                if painter.is_visible_point(mine.x, mine.y, 40.0) {
+                    let is_owner = data.local_player_id.as_deref() == Some(mine.owner_id.as_str());
+                    let is_ally = local_team
+                        .map(|t| t.is_ally_of(mine.owner_team))
+                        .unwrap_or(false);
+                    if is_owner || is_ally {
+                        painter.draw_stealth_mine(window, mine, data.snapshot.time);
+                    }
+                }
+            }
+            for drop in &data.snapshot.drops {
+                if painter.is_visible_point(drop.x, drop.y, 60.0) {
+                    painter.draw_supply_drop(window, cx, drop, data.snapshot.time);
+                }
+            }
+
             // 3. Tactical aim sightline & predicted bounce arrow
             if data.show_overlay {
                 if let Some(preview) = &data.aim_preview {
@@ -771,15 +884,22 @@ pub fn render_arena_canvas(
             for tank in &data.snapshot.tanks {
                 if painter.is_visible_point(tank.x, tank.y, 90.0) {
                     let is_local = data.local_player_id.as_deref() == Some(tank.id.as_str());
-                    painter.draw_tank_25d(window, cx, tank, is_local, data.show_overlay);
+                    painter.draw_tank_25d(
+                        window,
+                        cx,
+                        tank,
+                        data.snapshot.mode,
+                        is_local,
+                        data.show_overlay,
+                    );
                 }
             }
 
-            // 6. 2.5D Extruded Obstacles (depth-sorted by index, zero String clones!)
+            // 6. 2.5D Extruded Obstacles (depth-sorted by index, skip water which is drawn on ground!)
             let mut order: Vec<usize> = (0..data.arena.obstacles.len())
                 .filter(|&i| {
                     let o = &data.arena.obstacles[i];
-                    painter.is_visible_rect(o.x, o.y, o.w, o.h, 80.0)
+                    o.kind != ObstacleKind::Water && painter.is_visible_rect(o.x, o.y, o.w, o.h, 80.0)
                 })
                 .collect();
             order.sort_by(|&a, &b| {
@@ -790,7 +910,12 @@ pub fn render_arena_canvas(
                 db.partial_cmp(&da).unwrap_or(std::cmp::Ordering::Equal)
             });
             for idx in order {
-                painter.draw_obstacle_25d(window, &data.arena.obstacles[idx]);
+                painter.draw_obstacle_25d(window, &data.arena.obstacles[idx], data.arena.theme);
+            }
+
+            // 6b. 2.5D Trees (lush canopies or desert palms drawn above ground/tanks)
+            if !data.arena.trees.is_empty() {
+                painter.draw_trees_25d(window, &data.arena.trees, data.arena.theme);
             }
 
             // 7. Glowing AP Shells & Tracers
@@ -805,6 +930,16 @@ pub fn render_arena_canvas(
 
             // 9. World-space Floating Turkish Combat Callouts
             painter.draw_floating_texts(window, cx, &vfx);
+
+            // 9b. Directional Arrows pointing to every active Supply Drop crate!
+            if !data.snapshot.drops.is_empty() {
+                painter.draw_drop_direction_arrows(
+                    window,
+                    cx,
+                    &data.snapshot.drops,
+                    data.snapshot.time,
+                );
+            }
 
             // 10. Dynamic Aim Reticle at mouse cursor
             if let Some((mx, my)) = data.mouse_world {
@@ -1053,12 +1188,114 @@ impl Canvas25D {
         let w = arena.world_width;
         let h = arena.world_height;
 
-        // Industrial concrete slab + subtle lighter central fighting zone (GPU quads)
-        window.paint_quad(fill(self.rect_bounds(0.0, 0.0, w, h), hex_hsla(0x1f252d, 1.0)));
-        window.paint_quad(fill(
-            self.rect_bounds(w * 0.14, h * 0.14, w * 0.72, h * 0.72),
-            hex_hsla(0x262d36, 0.75),
-        ));
+        match arena.theme {
+            ArenaTheme::Industrial => {
+                // Industrial concrete slab + subtle lighter central fighting zone (GPU quads)
+                window.paint_quad(fill(self.rect_bounds(0.0, 0.0, w, h), hex_hsla(0x1f252d, 1.0)));
+                window.paint_quad(fill(
+                    self.rect_bounds(w * 0.14, h * 0.14, w * 0.72, h * 0.72),
+                    hex_hsla(0x262d36, 0.75),
+                ));
+            }
+            ArenaTheme::City => {
+                // European urban cobblestone / sidewalk base
+                window.paint_quad(fill(self.rect_bounds(0.0, 0.0, w, h), hex_hsla(0x32363d, 1.0)));
+                // Central stone plaza square around the fountain
+                window.paint_quad(quad(
+                    self.rect_bounds(945.0, 520.0, 410.0, 400.0),
+                    Corners::all(px((12.0 * self.zoom).max(3.0))),
+                    hex_hsla(0x40444d, 0.95),
+                    Edges::all(px((2.0 * self.zoom).max(1.0))),
+                    hex_hsla(0x646a75, 0.55),
+                    BorderStyle::Solid,
+                ));
+                // Asphalt road network
+                for r in &arena.roads {
+                    let min_x = r.x1.min(r.x2) - r.width * 0.5;
+                    let min_y = r.y1.min(r.y2) - r.width * 0.5;
+                    let rw = (r.x2 - r.x1).abs() + r.width;
+                    let rh = (r.y2 - r.y1).abs() + r.width;
+                    if !self.is_visible_rect(min_x, min_y, rw, rh, 20.0) {
+                        continue;
+                    }
+                    // Curb border + dark asphalt surface
+                    window.paint_quad(fill(
+                        self.rect_bounds(min_x - 4.0, min_y - 4.0, rw + 8.0, rh + 8.0),
+                        hex_hsla(0x4b515c, 0.85),
+                    ));
+                    window.paint_quad(fill(
+                        self.rect_bounds(min_x, min_y, rw, rh),
+                        hex_hsla(0x1f242c, 1.0),
+                    ));
+                }
+                // Crisp dashed lane centerlines along all roads
+                for r in &arena.roads {
+                    self.stroke_dashed_line(
+                        window,
+                        self.w2s(r.x1, r.y1),
+                        self.w2s(r.x2, r.y2),
+                        2.0,
+                        18.0,
+                        16.0,
+                        hex_hsla(0xe2e8f0, 0.28),
+                    );
+                }
+            }
+            ArenaTheme::Desert => {
+                // Warm golden-ochre tactical desert sand base + sunlit dune ridges
+                window.paint_quad(fill(self.rect_bounds(0.0, 0.0, w, h), hex_hsla(0x5c4a32, 1.0)));
+                window.paint_quad(fill(
+                    self.rect_bounds(w * 0.08, h * 0.08, w * 0.84, h * 0.84),
+                    hex_hsla(0x6d583c, 0.78),
+                ));
+                // Swept sand dune drifts across the desert floor
+                for &(dx0, dy0, dw, dh) in &[
+                    (110.0, 140.0, 460.0, 120.0),
+                    (740.0, 110.0, 520.0, 110.0),
+                    (1480.0, 160.0, 500.0, 120.0),
+                    (240.0, 560.0, 360.0, 150.0),
+                    (1560.0, 580.0, 380.0, 140.0),
+                    (160.0, 1080.0, 480.0, 120.0),
+                    (820.0, 1120.0, 540.0, 110.0),
+                    (1520.0, 1070.0, 480.0, 120.0),
+                ] {
+                    if self.is_visible_rect(dx0, dy0, dw, dh, 20.0) {
+                        window.paint_quad(quad(
+                            self.rect_bounds(dx0, dy0, dw, dh),
+                            Corners::all(px((28.0 * self.zoom).max(4.0))),
+                            hex_hsla(0x7d6646, 0.42),
+                            Edges::all(px(0.0)),
+                            transparent_black(),
+                            BorderStyle::Solid,
+                        ));
+                    }
+                }
+            }
+            ArenaTheme::Grassland => {
+                // Lush tactical meadow grass floor ("etraf çimen")
+                window.paint_quad(fill(self.rect_bounds(0.0, 0.0, w, h), hex_hsla(0x253922, 1.0)));
+                window.paint_quad(fill(
+                    self.rect_bounds(w * 0.08, h * 0.08, w * 0.84, h * 0.84),
+                    hex_hsla(0x2e4629, 0.78),
+                ));
+                // Subtle natural meadow grass patches
+                for &(px0, py0, pw, ph) in &[
+                    (120.0, 120.0, 340.0, 260.0),
+                    (520.0, 520.0, 310.0, 280.0),
+                    (140.0, 920.0, 360.0, 270.0),
+                    (1460.0, 140.0, 380.0, 260.0),
+                    (1380.0, 540.0, 320.0, 280.0),
+                    (1520.0, 960.0, 360.0, 260.0),
+                ] {
+                    if self.is_visible_rect(px0, py0, pw, ph, 20.0) {
+                        window.paint_quad(fill(
+                            self.rect_bounds(px0, py0, pw, ph),
+                            hex_hsla(0x365430, 0.35),
+                        ));
+                    }
+                }
+            }
+        }
 
         // Single batched PathBuilder for ALL visible 100x100 tactical grid lines!
         let x_start = (((self.view_min_x / 100.0).floor() * 100.0).max(100.0)) as i32;
@@ -1089,23 +1326,129 @@ impl Canvas25D {
         }
         if has_grid {
             if let Ok(path) = grid_pb.build() {
-                window.paint_path(path, hex_hsla(0x94a3b8, 0.075));
+                let grid_col = match arena.theme {
+                    ArenaTheme::Industrial => hex_hsla(0x94a3b8, 0.075),
+                    ArenaTheme::Grassland => hex_hsla(0xd9f99d, 0.045),
+                    ArenaTheme::City => hex_hsla(0x94a3b8, 0.03),
+                    ArenaTheme::Desert => hex_hsla(0xfef3c7, 0.055),
+                };
+                window.paint_path(path, grid_col);
             }
         }
 
-        // Center tactical line or FFA ring
-        if arena.mode.is_team_mode() {
-            self.stroke_dashed_line(
-                window,
-                self.w2s(w * 0.5, 24.0),
-                self.w2s(w * 0.5, h - 24.0),
-                2.0,
-                12.0,
-                10.0,
-                hex_hsla(0xfacc15, 0.12),
-            );
-        } else {
-            self.stroke_circle_quad(window, w * 0.5, h * 0.5, 280.0, 2.0, hex_hsla(0xfacc15, 0.12));
+        // Draw Water segments (river) & Bridges on ground layer
+        let mut has_water = false;
+        for o in &arena.obstacles {
+            if o.kind != ObstacleKind::Water {
+                continue;
+            }
+            has_water = true;
+            if !self.is_visible_rect(o.x - 16.0, o.y, o.w + 32.0, o.h, 20.0) {
+                continue;
+            }
+            // Earthy riverbank shore
+            window.paint_quad(fill(
+                self.rect_bounds(o.x - 12.0, o.y, o.w + 24.0, o.h),
+                hex_hsla(0x5b523e, 0.9),
+            ));
+            // Outer shallow river blue + deep center channel
+            window.paint_quad(fill(
+                self.rect_bounds(o.x, o.y, o.w, o.h),
+                hex_hsla(0x14526b, 1.0),
+            ));
+            window.paint_quad(fill(
+                self.rect_bounds(o.x + 28.0, o.y, (o.w - 56.0).max(10.0), o.h),
+                hex_hsla(0x0f3f54, 0.92),
+            ));
+            // Subtle water flow ripples
+            let mut rip = PathBuilder::stroke(px((1.6 * self.zoom).max(0.9)));
+            let mut ry = o.y + 28.0;
+            let mut idx = 0usize;
+            while ry < o.y + o.h - 18.0 {
+                let rx = o.x + 55.0 + ((idx * 97) % (o.w.max(120.0) as usize - 110)) as f32;
+                rip.move_to(self.w2s(rx, ry));
+                rip.line_to(self.w2s(rx + 42.0, ry + 8.0));
+                ry += 38.0;
+                idx += 1;
+            }
+            if let Ok(path) = rip.build() {
+                window.paint_path(path, hex_hsla(0x67e8f9, 0.22));
+            }
+        }
+
+        // Draw 2.5D Bridges spanning over the river
+        for b in &arena.bridges {
+            if !self.is_visible_rect(b.x, b.y, b.w, b.h, 40.0) {
+                continue;
+            }
+            // Bridge shadow onto river
+            window.paint_quad(fill(
+                self.rect_bounds(b.x + 6.0, b.y + 10.0, b.w, b.h),
+                hex_hsla(0x071a24, 0.45),
+            ));
+            // Warm dirt approach aprons at both ends of bridge
+            window.paint_quad(fill(
+                self.rect_bounds(b.x - 34.0, b.y + 16.0, 38.0, b.h - 32.0),
+                hex_hsla(0x5e533e, 0.65),
+            ));
+            window.paint_quad(fill(
+                self.rect_bounds(b.x + b.w - 4.0, b.y + 16.0, 38.0, b.h - 32.0),
+                hex_hsla(0x5e533e, 0.65),
+            ));
+            // Main weathered timber/stone bridge deck
+            window.paint_quad(fill(
+                self.rect_bounds(b.x, b.y, b.w, b.h),
+                hex_hsla(0x7c5e3f, 1.0),
+            ));
+            window.paint_quad(fill(
+                self.rect_bounds(b.x + 6.0, b.y + 14.0, b.w - 12.0, b.h - 28.0),
+                hex_hsla(0x8f6e4b, 0.92),
+            ));
+            // Transverse wooden bridge plank seams
+            let mut plank_pb = PathBuilder::stroke(px((1.3 * self.zoom).max(0.8)));
+            let mut px_cur = b.x + 18.0;
+            while px_cur < b.x + b.w - 12.0 {
+                plank_pb.move_to(self.w2s(px_cur, b.y + 12.0));
+                plank_pb.line_to(self.w2s(px_cur, b.y + b.h - 12.0));
+                px_cur += 22.0;
+            }
+            if let Ok(path) = plank_pb.build() {
+                window.paint_path(path, hex_hsla(0x3f2d1c, 0.48));
+            }
+            // Raised 2.5D top & bottom bridge guardrails
+            window.paint_quad(quad(
+                self.rect_bounds(b.x, b.y, b.w, 12.0),
+                Corners::all(px(2.0)),
+                hex_hsla(0x5c432b, 1.0),
+                Edges::all(px((1.5 * self.zoom).max(1.0))),
+                hex_hsla(0xb08b64, 0.8),
+                BorderStyle::Solid,
+            ));
+            window.paint_quad(quad(
+                self.rect_bounds(b.x, b.y + b.h - 12.0, b.w, 12.0),
+                Corners::all(px(2.0)),
+                hex_hsla(0x5c432b, 1.0),
+                Edges::all(px((1.5 * self.zoom).max(1.0))),
+                hex_hsla(0xb08b64, 0.8),
+                BorderStyle::Solid,
+            ));
+        }
+
+        // Center tactical line or FFA ring (skip when river or city plaza already anchors map)
+        if !has_water && arena.theme != ArenaTheme::City {
+            if arena.mode.is_team_mode() {
+                self.stroke_dashed_line(
+                    window,
+                    self.w2s(w * 0.5, 24.0),
+                    self.w2s(w * 0.5, h - 24.0),
+                    2.0,
+                    12.0,
+                    10.0,
+                    hex_hsla(0xfacc15, 0.12),
+                );
+            } else {
+                self.stroke_circle_quad(window, w * 0.5, h * 0.5, 280.0, 2.0, hex_hsla(0xfacc15, 0.12));
+            }
         }
 
         // Spawn bay markings via GPU quad borders (zero tessellation!)
@@ -1182,7 +1525,9 @@ impl Canvas25D {
         let mut pb = PathBuilder::fill();
         let mut has_any = false;
         for o in obstacles {
-            if !self.is_visible_rect(o.x, o.y, o.w, o.h, 80.0) {
+            if matches!(o.kind, ObstacleKind::Water | ObstacleKind::Fountain)
+                || !self.is_visible_rect(o.x, o.y, o.w, o.h, 80.0)
+            {
                 continue;
             }
             let sx = o.height * 0.62;
@@ -1202,12 +1547,183 @@ impl Canvas25D {
         }
     }
 
-    fn draw_obstacle_25d(&self, window: &mut Window, o: &Obstacle) {
+    fn draw_obstacle_25d(&self, window: &mut Window, o: &Obstacle, theme: ArenaTheme) {
+        if o.kind == ObstacleKind::Water {
+            return;
+        }
         let cx = o.x + o.w * 0.5;
         let cy = o.y + o.h * 0.5;
         let parallax = (o.height / 30.0) * 0.045;
         let off_x = clamp((cx - self.cam_x) * parallax, -16.0, 16.0);
         let off_y = -o.height * 0.48 + clamp((cy - self.cam_y) * parallax, -14.0, 14.0);
+
+        // Ornate circular city plaza fountain (ObstacleKind::Fountain)
+        if o.kind == ObstacleKind::Fountain {
+            let r = o.w.min(o.h) * 0.5;
+            // Ground shadow
+            self.fill_circle_quad(window, cx + 6.0, cy + 7.0, r + 4.0, hex_hsla(0x000000, 0.36));
+            // Outer carved stone basin rim
+            self.fill_circle_quad(window, cx, cy, r, hex_hsla(0x7d7a74, 1.0));
+            self.stroke_circle_quad(window, cx, cy, r, 2.5, hex_hsla(0x3f3d3a, 0.9));
+            self.stroke_circle_quad(window, cx, cy, r - 6.0, 1.5, hex_hsla(0xa8a49c, 0.75));
+            // Sparkling turquoise fountain pool
+            self.fill_circle_quad(window, cx, cy, r - 14.0, hex_hsla(0x166885, 1.0));
+            self.fill_circle_quad(window, cx, cy, r - 28.0, hex_hsla(0x1e83a6, 0.92));
+            // Concentric water ripple rings
+            self.stroke_circle_quad(window, cx, cy, r * 0.62, 1.5, hex_hsla(0x7dd3fc, 0.45));
+            self.stroke_circle_quad(window, cx, cy, r * 0.42, 1.4, hex_hsla(0xbae6fd, 0.55));
+            // Raised central stone fountain pedestal + bright water spray
+            self.fill_circle_quad(window, cx + 3.0, cy + 4.0, 26.0, hex_hsla(0x082f49, 0.4));
+            self.fill_circle_quad(window, cx, cy - 4.0, 25.0, hex_hsla(0x8c8880, 1.0));
+            self.stroke_circle_quad(window, cx, cy - 4.0, 25.0, 2.0, hex_hsla(0x4b4945, 0.9));
+            self.fill_circle_quad(window, cx, cy - 8.0, 13.0, hex_hsla(0x38bdf8, 0.85));
+            self.fill_circle_quad(window, cx, cy - 10.0, 6.0, hex_hsla(0xe0f2fe, 0.95));
+            return;
+        }
+
+        // Tall 2.5D European urban buildings (ObstacleKind::Building)
+        if o.kind == ObstacleKind::Building {
+            let tx = o.x + off_x;
+            let ty = o.y + off_y;
+            let base = [
+                self.w2s(o.x, o.y),
+                self.w2s(o.x + o.w, o.y),
+                self.w2s(o.x + o.w, o.y + o.h),
+                self.w2s(o.x, o.y + o.h),
+            ];
+            let top = [
+                self.w2s(tx, ty),
+                self.w2s(tx + o.w, ty),
+                self.w2s(tx + o.w, ty + o.h),
+                self.w2s(tx, ty + o.h),
+            ];
+            // Extruded architectural brick/plaster walls
+            if off_y < 0.0 {
+                self.fill_poly(window, &[base[3], base[2], top[2], top[3]], hex_hsla(0x363b45, 1.0));
+            } else {
+                self.fill_poly(window, &[base[0], base[1], top[1], top[0]], hex_hsla(0x474d59, 1.0));
+            }
+            if off_x < 0.0 {
+                self.fill_poly(window, &[base[1], base[2], top[2], top[1]], hex_hsla(0x474d59, 1.0));
+            } else if off_x > 0.0 {
+                self.fill_poly(window, &[base[0], base[3], top[3], top[0]], hex_hsla(0x363b45, 1.0));
+            }
+            // Alternate warm terracotta & slate European rooftops deterministically by position
+            let is_terracotta = ((o.x as i32 / 100 + o.y as i32 / 100) % 2) == 0;
+            let (roof_col, trim_col, inner_col) = if is_terracotta {
+                (hex_hsla(0x6e473b, 1.0), hex_hsla(0x9c6d5e, 0.9), hex_hsla(0x52342b, 0.55))
+            } else {
+                (hex_hsla(0x4c5666, 1.0), hex_hsla(0x7c8899, 0.9), hex_hsla(0x343c47, 0.55))
+            };
+            window.paint_quad(quad(
+                self.rect_bounds(tx, ty, o.w, o.h),
+                Corners::all(px(2.0)),
+                roof_col,
+                Edges::all(px((2.5 * self.zoom).max(1.2))),
+                trim_col,
+                BorderStyle::Solid,
+            ));
+            // Recessed rooftop parapet courtyard + roof ridge line + AC/chimney detail
+            window.paint_quad(fill(
+                self.rect_bounds(tx + 14.0, ty + 14.0, (o.w - 28.0).max(8.0), (o.h - 28.0).max(8.0)),
+                inner_col,
+            ));
+            let mut ridge = PathBuilder::stroke(px((1.8 * self.zoom).max(1.0)));
+            if o.w >= o.h {
+                ridge.move_to(self.w2s(tx + 20.0, ty + o.h * 0.5));
+                ridge.line_to(self.w2s(tx + o.w - 20.0, ty + o.h * 0.5));
+            } else {
+                ridge.move_to(self.w2s(tx + o.w * 0.5, ty + 20.0));
+                ridge.line_to(self.w2s(tx + o.w * 0.5, ty + o.h - 20.0));
+            }
+            if let Ok(path) = ridge.build() {
+                window.paint_path(path, trim_col.opacity(0.65));
+            }
+            // Small rooftop vent/skylight box
+            window.paint_quad(fill(
+                self.rect_bounds(tx + 24.0, ty + 24.0, 26.0, 22.0),
+                hex_hsla(0x1e2530, 0.8),
+            ));
+            return;
+        }
+
+        // Chunky 2.5D beveled rectangular stone boulder matching the exact AABB hitbox (zero invisible corners!)
+        if o.kind == ObstacleKind::Rock {
+            let tx = o.x + off_x;
+            let ty = o.y + off_y;
+            let base = [
+                self.w2s(o.x, o.y),
+                self.w2s(o.x + o.w, o.y),
+                self.w2s(o.x + o.w, o.y + o.h),
+                self.w2s(o.x, o.y + o.h),
+            ];
+            let top = [
+                self.w2s(tx, ty),
+                self.w2s(tx + o.w, ty),
+                self.w2s(tx + o.w, ty + o.h),
+                self.w2s(tx, ty + o.h),
+            ];
+            // Extruded dark granite or warm desert sandstone cliff walls
+            let (side_dark, side_light, top_col, trim_col, ridge_col, crack_col) =
+                if theme == ArenaTheme::Desert {
+                    (
+                        hex_hsla(0x6e4d2e, 1.0),
+                        hex_hsla(0x876039, 1.0),
+                        hex_hsla(0xa3784a, 1.0),
+                        hex_hsla(0xc49a68, 0.9),
+                        hex_hsla(0xb58857, 0.85),
+                        hex_hsla(0x52371e, 0.55),
+                    )
+                } else {
+                    (
+                        hex_hsla(0x3b3936, 1.0),
+                        hex_hsla(0x4d4a46, 1.0),
+                        hex_hsla(0x6b6862, 1.0),
+                        hex_hsla(0x8c887f, 0.9),
+                        hex_hsla(0x7e7a72, 0.85),
+                        hex_hsla(0x3b3936, 0.55),
+                    )
+                };
+            if off_y < 0.0 {
+                self.fill_poly(window, &[base[3], base[2], top[2], top[3]], side_dark);
+            } else {
+                self.fill_poly(window, &[base[0], base[1], top[1], top[0]], side_light);
+            }
+            if off_x < 0.0 {
+                self.fill_poly(window, &[base[1], base[2], top[2], top[1]], side_light);
+            } else if off_x > 0.0 {
+                self.fill_poly(window, &[base[0], base[3], top[3], top[0]], side_dark);
+            }
+            // Exact-footprint boulder top with subtle rounded corners & bevel
+            window.paint_quad(quad(
+                self.rect_bounds(tx, ty, o.w, o.h),
+                Corners::all(px((6.0 * self.zoom).max(2.0))),
+                top_col,
+                Edges::all(px((2.0 * self.zoom).max(1.0))),
+                trim_col,
+                BorderStyle::Solid,
+            ));
+            // Inner rocky ridge facet & natural stone cracks
+            let pad_x = o.w * 0.14;
+            let pad_y = o.h * 0.14;
+            let ridge = [
+                self.w2s(tx + pad_x, ty + pad_y * 1.4),
+                self.w2s(tx + o.w - pad_x * 1.2, ty + pad_y),
+                self.w2s(tx + o.w - pad_x, ty + o.h - pad_y * 1.5),
+                self.w2s(tx + pad_x * 1.3, ty + o.h - pad_y),
+            ];
+            self.fill_poly(window, &ridge, ridge_col);
+            let mut crack_pb = PathBuilder::stroke(px((1.4 * self.zoom).max(0.9)));
+            crack_pb.move_to(self.w2s(tx + o.w * 0.22, ty + o.h * 0.30));
+            crack_pb.line_to(self.w2s(tx + o.w * 0.52, ty + o.h * 0.48));
+            crack_pb.line_to(self.w2s(tx + o.w * 0.78, ty + o.h * 0.40));
+            crack_pb.move_to(self.w2s(tx + o.w * 0.52, ty + o.h * 0.48));
+            crack_pb.line_to(self.w2s(tx + o.w * 0.42, ty + o.h * 0.76));
+            if let Ok(path) = crack_pb.build() {
+                window.paint_path(path, crack_col);
+            }
+            return;
+        }
 
         let tx = o.x + off_x;
         let ty = o.y + off_y;
@@ -1225,12 +1741,27 @@ impl Canvas25D {
                 hex_hsla(0x2c3a4f, 1.0),
                 hex_hsla(0x94a3b8, 1.0),
             ),
-            ObstacleKind::Concrete => (
-                hex_hsla(0x525b66, 1.0),
-                hex_hsla(0x2b313a, 1.0),
-                hex_hsla(0x3d4550, 1.0),
-                hex_hsla(0x74808f, 1.0),
-            ),
+            ObstacleKind::Concrete
+            | ObstacleKind::Rock
+            | ObstacleKind::Water
+            | ObstacleKind::Building
+            | ObstacleKind::Fountain => {
+                if theme == ArenaTheme::Desert {
+                    (
+                        hex_hsla(0x968265, 1.0),
+                        hex_hsla(0x5c4e3b, 1.0),
+                        hex_hsla(0x75644c, 1.0),
+                        hex_hsla(0xb8a382, 1.0),
+                    )
+                } else {
+                    (
+                        hex_hsla(0x525b66, 1.0),
+                        hex_hsla(0x2b313a, 1.0),
+                        hex_hsla(0x3d4550, 1.0),
+                        hex_hsla(0x74808f, 1.0),
+                    )
+                }
+            }
         };
 
         let base = [
@@ -1304,39 +1835,115 @@ impl Canvas25D {
         }
     }
 
+    fn draw_trees_25d(&self, window: &mut Window, trees: &[TreeProp], theme: ArenaTheme) {
+        for t in trees {
+            if !self.is_visible_point(t.x, t.y, t.radius + 30.0) {
+                continue;
+            }
+            // Soft ground shadow
+            self.fill_circle_quad(window, t.x + 10.0, t.y + 11.0, t.radius * 0.96, hex_hsla(0x091208, 0.36));
+            // Trunk base hint
+            self.fill_circle_quad(window, t.x, t.y, t.radius * 0.24, hex_hsla(0x5c4028, 0.88));
+            let lift_y = -12.0;
+
+            if theme == ArenaTheme::Desert {
+                // Starburst desert oasis palm fronds!
+                let mut frond_pb = PathBuilder::stroke(px((4.6 * self.zoom).max(2.0)));
+                for i in 0..7 {
+                    let a = (i as f32 / 7.0) * TAU + 0.3;
+                    frond_pb.move_to(self.w2s(t.x, t.y + lift_y));
+                    frond_pb.line_to(self.w2s(
+                        t.x + a.cos() * t.radius * 1.05,
+                        t.y + lift_y + a.sin() * t.radius * 1.05,
+                    ));
+                }
+                if let Ok(path) = frond_pb.build() {
+                    window.paint_path(path, hex_hsla(0x36692c, 0.90));
+                }
+                let mut hi_pb = PathBuilder::stroke(px((2.0 * self.zoom).max(1.0)));
+                for i in 0..7 {
+                    let a = (i as f32 / 7.0) * TAU + 0.3;
+                    hi_pb.move_to(self.w2s(t.x, t.y + lift_y));
+                    hi_pb.line_to(self.w2s(
+                        t.x + a.cos() * t.radius * 0.82,
+                        t.y + lift_y + a.sin() * t.radius * 0.82,
+                    ));
+                }
+                if let Ok(path) = hi_pb.build() {
+                    window.paint_path(path, hex_hsla(0x5b9445, 0.85));
+                }
+                self.fill_circle_quad(window, t.x, t.y + lift_y, t.radius * 0.24, hex_hsla(0x5e4226, 0.95));
+            } else {
+                // Layered leafy forest canopy
+                self.fill_circle_quad(window, t.x, t.y + lift_y, t.radius, hex_hsla(0x1e4d23, 0.88));
+                self.fill_circle_quad(window, t.x - t.radius * 0.22, t.y + lift_y - t.radius * 0.16, t.radius * 0.72, hex_hsla(0x2b6b30, 0.88));
+                self.fill_circle_quad(window, t.x + t.radius * 0.24, t.y + lift_y + t.radius * 0.12, t.radius * 0.62, hex_hsla(0x265e2b, 0.86));
+                self.fill_circle_quad(window, t.x - t.radius * 0.16, t.y + lift_y - t.radius * 0.26, t.radius * 0.42, hex_hsla(0x408c42, 0.78));
+                self.stroke_circle_quad(window, t.x, t.y + lift_y, t.radius, 1.5, hex_hsla(0x133317, 0.75));
+            }
+        }
+    }
+
     fn draw_tank_25d(
         &self,
         window: &mut Window,
         cx: &mut App,
         tank: &TankSnapshot,
+        mode: GameMode,
         is_local: bool,
         show_overlay: bool,
     ) {
-        let hx = TANK_SPEC.half_length;
-        let hy = TANK_SPEC.half_width;
-        let palette = tank_palette(tank.team, tank.alive);
+        let spec = tank.tank_model.spec();
+        let hx = spec.half_length;
+        let hy = spec.half_width;
+        let barrel_len = spec.barrel_length;
+        let realistic_paint = mode != GameMode::TwoVsTwo && tank.alive;
+        let palette = if mode == GameMode::TwoVsTwo {
+            tank_palette(tank.team, tank.alive)
+        } else {
+            realistic_tank_palette(tank.tank_model, tank.team, tank.alive)
+        };
         let hc = tank.hull_angle.cos();
         let hs = tank.hull_angle.sin();
+        let tc = tank.turret_angle.cos();
+        let ts = tank.turret_angle.sin();
 
-        // 1. Ground Shadow
+        // Authentic real-world top-down hull proportions (collision OBB stays identical & fair)
+        let style = tank.tank_model.visual_style();
+        let (vhx, vhy) = match style {
+            TankVisualStyle::M48Patton | TankVisualStyle::M60Patton => (hx + 0.5, hy + 0.5),
+            TankVisualStyle::M60TmSabra => (hx + 1.5, hy + 1.0),
+            TankVisualStyle::Abrams => (hx + 3.0, hy + 2.2),
+            TankVisualStyle::SovietEarly | TankVisualStyle::T72Series => (hx - 2.5, hy - 1.0),
+            TankVisualStyle::T80U => (hx - 1.8, hy - 0.5),
+            TankVisualStyle::T90MProryv => (hx - 1.5, hy + 0.5),
+            TankVisualStyle::Leopard1 => (hx + 2.0, hy - 1.0),
+            TankVisualStyle::Leopard2A4 | TankVisualStyle::Leopard2Arrow => (hx + 3.2, hy + 1.6),
+            TankVisualStyle::Altay => (hx + 3.4, hy + 1.8),
+            TankVisualStyle::CenturionVickers => (hx + 1.2, hy + 0.2),
+            TankVisualStyle::Chieftain => (hx + 2.5, hy + 1.2),
+            TankVisualStyle::Challenger => (hx + 3.2, hy + 2.0),
+        };
+
+        // 1. Soft grounded contact shadow
         self.fill_rot_rect(
             window,
-            tank.x + 8.0,
+            tank.x + 7.5,
             tank.y + 8.0,
             tank.hull_angle,
-            -hx - 2.0,
-            -hy - 2.0,
-            hx * 2.0 + 4.0,
-            hy * 2.0 + 4.0,
+            -vhx - 2.5,
+            -vhy - 2.0,
+            vhx * 2.0 + 5.0,
+            vhy * 2.0 + 4.0,
             0.0,
-            hex_hsla(0x000000, 0.42),
+            hex_hsla(0x000000, 0.44),
         );
 
-        // 2. Subtle frontal armor arc when overlay enabled
+        // 2. Subtle frontal armor arc when tactical overlay enabled
         if show_overlay && tank.alive {
-            let arc_col = palette.accent.opacity(if is_local { 0.35 } else { 0.22 });
-            let r = hx + 13.0;
-            let mut pb = PathBuilder::stroke(px((2.0 * self.zoom).max(1.2)));
+            let arc_col = palette.accent.opacity(if is_local { 0.34 } else { 0.20 });
+            let r = vhx + 13.0;
+            let mut pb = PathBuilder::stroke(px((1.8 * self.zoom).max(1.1)));
             let steps = 8;
             for i in 0..=steps {
                 let t = -0.58 + (i as f32 / steps as f32) * 1.16;
@@ -1353,262 +1960,230 @@ impl Canvas25D {
             }
         }
 
-        // 3. Lower Tracks (batched into 1 PathBuilder)
+        // 3. Detailed Steel Tracks + Rubber Pads + Drive Sprockets & Idler Hubs
         {
             let mut tracks_pb = PathBuilder::fill();
-            self.push_rot_rect_to_builder(&mut tracks_pb, tank.x, tank.y, hc, hs, -hx - 1.0, -hy, hx * 2.0 + 2.0, 10.0, 0.0);
-            self.push_rot_rect_to_builder(&mut tracks_pb, tank.x, tank.y, hc, hs, -hx - 1.0, hy - 10.0, hx * 2.0 + 2.0, 10.0, 0.0);
+            self.push_rot_rect_to_builder(&mut tracks_pb, tank.x, tank.y, hc, hs, -vhx - 1.5, -vhy, vhx * 2.0 + 3.0, 9.2, 0.0);
+            self.push_rot_rect_to_builder(&mut tracks_pb, tank.x, tank.y, hc, hs, -vhx - 1.5, vhy - 9.2, vhx * 2.0 + 3.0, 9.2, 0.0);
             if let Ok(path) = tracks_pb.build() {
-                window.paint_path(path, hex_hsla(0x14181f, 1.0));
+                window.paint_path(path, hex_hsla(0x13161b, 1.0));
             }
         }
-
-        // Track cleats (all cleats batched into 1 PathBuilder!)
         {
             let mut cleats_pb = PathBuilder::fill();
-            let mut tx = -hx + 3.0;
-            while tx < hx - 4.0 {
-                self.push_rot_rect_to_builder(&mut cleats_pb, tank.x, tank.y, hc, hs, tx, -hy + 1.0, 4.0, 8.0, 0.0);
-                self.push_rot_rect_to_builder(&mut cleats_pb, tank.x, tank.y, hc, hs, tx, hy - 9.0, 4.0, 8.0, 0.0);
-                tx += 9.0;
+            let mut tx = -vhx + 2.0;
+            while tx < vhx - 3.5 {
+                self.push_rot_rect_to_builder(&mut cleats_pb, tank.x, tank.y, hc, hs, tx, -vhy + 1.0, 3.6, 7.2, 0.0);
+                self.push_rot_rect_to_builder(&mut cleats_pb, tank.x, tank.y, hc, hs, tx, vhy - 8.2, 3.6, 7.2, 0.0);
+                tx += 7.5;
             }
             if let Ok(path) = cleats_pb.build() {
-                window.paint_path(path, hex_hsla(0x2d3748, 1.0));
+                window.paint_path(path, hex_hsla(0x2a303a, 1.0));
             }
         }
-
-        // Lower hull base
-        self.fill_rot_rect(
-            window,
-            tank.x,
-            tank.y,
-            tank.hull_angle,
-            -hx + 2.0,
-            -hy + 5.0,
-            hx * 2.0 - 4.0,
-            hy * 2.0 - 10.0,
-            0.0,
-            palette.hull_dark,
-        );
-
-        // 4. Upper 2.5D Extruded Hull Deck (lifted -5 world Y)
-        let hull_lift = -5.0;
-        self.fill_rot_rect(
-            window,
-            tank.x,
-            tank.y,
-            tank.hull_angle,
-            -hx + 3.0,
-            -hy + 6.0,
-            hx * 2.0 - 6.0,
-            hy * 2.0 - 12.0,
-            hull_lift,
-            palette.hull_main,
-        );
-        self.stroke_rot_rect(
-            window,
-            tank.x,
-            tank.y,
-            tank.hull_angle,
-            -hx + 3.0,
-            -hy + 6.0,
-            hx * 2.0 - 6.0,
-            hy * 2.0 - 12.0,
-            hull_lift,
-            2.0,
-            hex_hsla(0x0f172a, 0.78),
-        );
-
-        // Sloped Front Glacis Plate
-        let glacis = [
-            self.w2s_rot(tank.x, tank.y, tank.hull_angle, hx - 15.0, -hy + 8.0, hull_lift),
-            self.w2s_rot(tank.x, tank.y, tank.hull_angle, hx - 2.0, -hy + 10.0, hull_lift),
-            self.w2s_rot(tank.x, tank.y, tank.hull_angle, hx - 2.0, hy - 10.0, hull_lift),
-            self.w2s_rot(tank.x, tank.y, tank.hull_angle, hx - 15.0, hy - 8.0, hull_lift),
-        ];
-        self.fill_poly(window, &glacis, palette.hull_top);
-
-        // Front armor chevron accent (1 single stroke path)
         {
-            let mut chev = PathBuilder::stroke(px((2.2 * self.zoom).max(1.2)));
-            chev.move_to(self.w2s_rot(tank.x, tank.y, tank.hull_angle, hx - 12.0, -8.0, hull_lift));
-            chev.line_to(self.w2s_rot(tank.x, tank.y, tank.hull_angle, hx - 5.0, 0.0, hull_lift));
-            chev.line_to(self.w2s_rot(tank.x, tank.y, tank.hull_angle, hx - 12.0, 8.0, hull_lift));
-            if let Ok(path) = chev.build() {
-                window.paint_path(path, palette.accent);
+            let mut hub_pb = PathBuilder::fill();
+            for &ex in &[-vhx - 1.5, vhx - 2.5] {
+                self.push_rot_rect_to_builder(&mut hub_pb, tank.x, tank.y, hc, hs, ex, -vhy + 1.2, 4.0, 6.8, 0.0);
+                self.push_rot_rect_to_builder(&mut hub_pb, tank.x, tank.y, hc, hs, ex, vhy - 8.0, 4.0, 6.8, 0.0);
+            }
+            if let Ok(path) = hub_pb.build() {
+                window.paint_path(path, hex_hsla(0x4b5563, 0.96));
             }
         }
 
-        // Headlights (batched into 1 PathBuilder)
+        // Lower armored hull tub
+        self.fill_rot_rect(
+            window, tank.x, tank.y, tank.hull_angle,
+            -vhx + 2.0, -vhy + 5.0, vhx * 2.0 - 4.0, vhy * 2.0 - 10.0,
+            0.0, palette.hull_dark,
+        );
+
+        // 4. Authentic Real-World Upper Hull Deck + Camo Patches + Engine Decks (15 MBT families)
+        let hull_lift = -5.0;
+        self.draw_tank_hull_25d(
+            window,
+            tank,
+            style,
+            &palette,
+            realistic_paint,
+            vhx,
+            vhy,
+            hc,
+            hs,
+            hull_lift,
+        );
+        // Nitro exhaust flame jet behind hull when active!
+        if tank.alive && tank.nitro_timer > 0.01 {
+            self.fill_rot_rect(
+                window,
+                tank.x,
+                tank.y,
+                tank.hull_angle,
+                -vhx - 16.0,
+                -8.5,
+                16.0,
+                5.5,
+                hull_lift + 1.0,
+                hex_hsla(0x38bdf8, 0.85),
+            );
+            self.fill_rot_rect(
+                window,
+                tank.x,
+                tank.y,
+                tank.hull_angle,
+                -vhx - 16.0,
+                3.0,
+                16.0,
+                5.5,
+                hull_lift + 1.0,
+                hex_hsla(0x38bdf8, 0.85),
+            );
+            self.fill_rot_rect(
+                window,
+                tank.x,
+                tank.y,
+                tank.hull_angle,
+                -vhx - 10.0,
+                -7.2,
+                10.0,
+                3.0,
+                hull_lift + 1.0,
+                hex_hsla(0xe0f2fe, 0.95),
+            );
+            self.fill_rot_rect(
+                window,
+                tank.x,
+                tank.y,
+                tank.hull_angle,
+                -vhx - 10.0,
+                4.2,
+                10.0,
+                3.0,
+                hull_lift + 1.0,
+                hex_hsla(0xe0f2fe, 0.95),
+            );
+        }
+
+        // Front tow shackles + subtle tactical orientation chevron + twin headlights
         if tank.alive {
             let mut hl_pb = PathBuilder::fill();
-            self.push_rot_rect_to_builder(&mut hl_pb, tank.x, tank.y, hc, hs, hx - 4.0, -hy + 10.0, 3.0, 4.0, hull_lift);
-            self.push_rot_rect_to_builder(&mut hl_pb, tank.x, tank.y, hc, hs, hx - 4.0, hy - 14.0, 3.0, 4.0, hull_lift);
+            self.push_rot_rect_to_builder(&mut hl_pb, tank.x, tank.y, hc, hs, vhx - 3.8, -vhy + 9.2, 2.8, 3.6, hull_lift);
+            self.push_rot_rect_to_builder(&mut hl_pb, tank.x, tank.y, hc, hs, vhx - 3.8, vhy - 12.8, 2.8, 3.6, hull_lift);
             if let Ok(path) = hl_pb.build() {
-                window.paint_path(path, hex_hsla(0xfef08a, 1.0));
+                window.paint_path(path, hex_hsla(0xfef08a, 0.95));
             }
         }
-
-        // Rear engine deck grill (1 fill + 1 batched stroke)
-        self.fill_rot_rect(
-            window,
-            tank.x,
-            tank.y,
-            tank.hull_angle,
-            -hx + 6.0,
-            -hy + 10.0,
-            16.0,
-            hy * 2.0 - 20.0,
-            hull_lift,
-            hex_hsla(0x0f172a, 0.65),
-        );
+        // Subtle front chevron (full brightness in 2v2, understated tactical stencil in 1v1/FFA)
         {
-            let mut grill_pb = PathBuilder::stroke(px((1.4 * self.zoom).max(1.0)));
-            let mut gy = -hy + 13.0;
-            while gy <= hy - 13.0 {
-                grill_pb.move_to(self.w2s_rot(tank.x, tank.y, tank.hull_angle, -hx + 8.0, gy, hull_lift));
-                grill_pb.line_to(self.w2s_rot(tank.x, tank.y, tank.hull_angle, -hx + 20.0, gy, hull_lift));
-                gy += 5.0;
-            }
-            if let Ok(path) = grill_pb.build() {
-                window.paint_path(path, hex_hsla(0x94a3b8, 0.28));
+            let chev_col = if realistic_paint {
+                palette.accent.opacity(0.65)
+            } else {
+                palette.accent
+            };
+            let mut chev = PathBuilder::stroke(px((1.8 * self.zoom).max(1.0)));
+            chev.move_to(self.w2s_rot(tank.x, tank.y, tank.hull_angle, vhx - 9.5, -5.5, hull_lift));
+            chev.line_to(self.w2s_rot(tank.x, tank.y, tank.hull_angle, vhx - 4.0, 0.0, hull_lift));
+            chev.line_to(self.w2s_rot(tank.x, tank.y, tank.hull_angle, vhx - 9.5, 5.5, hull_lift));
+            if let Ok(path) = chev.build() {
+                window.paint_path(path, chev_col);
             }
         }
 
         // Flash overlay on hit / ricochet
         if tank.ricochet_flash > 0.01 {
             self.fill_rot_rect(
-                window,
-                tank.x,
-                tank.y,
-                tank.hull_angle,
-                -hx,
-                -hy,
-                hx * 2.0,
-                hy * 2.0,
-                hull_lift,
+                window, tank.x, tank.y, tank.hull_angle,
+                -vhx, -vhy, vhx * 2.0, vhy * 2.0, hull_lift,
                 hex_hsla(0x22d3ee, (tank.ricochet_flash * 0.45).min(0.6)),
             );
         }
         if tank.hit_flash > 0.01 {
             self.fill_rot_rect(
-                window,
-                tank.x,
-                tank.y,
-                tank.hull_angle,
-                -hx,
-                -hy,
-                hx * 2.0,
-                hy * 2.0,
-                hull_lift,
+                window, tank.x, tank.y, tank.hull_angle,
+                -vhx, -vhy, vhx * 2.0, vhy * 2.0, hull_lift,
                 hex_hsla(0xf87171, (tank.hit_flash * 0.55).min(0.65)),
             );
         }
 
-        // 5. Elevated 2.5D Turret & Recoiling Gun Barrel
+        // 5. Elevated 2.5D Turret & Recoiling Gun Barrel (Blueprint-accurate Cold War MBT turrets!)
         let recoil_dist = tank.recoil * 10.0;
-        let turret_lift = -11.0;
+        let turret_lift = -11.5;
 
-        // Turret shadow (GPU quad circle + barrel shadow)
-        self.fill_circle_quad(
-            window,
-            tank.x + 3.0,
-            tank.y - 2.0,
-            TANK_SPEC.turret_radius + 1.0,
-            hex_hsla(0x000000, 0.35),
-        );
+        // Cast turret ring collar shadow on hull + turret drop shadow + barrel shadow
+        self.fill_circle_quad(window, tank.x, tank.y + hull_lift, spec.turret_radius + 1.2, hex_hsla(0x0a0e14, 0.45));
+        self.fill_circle_quad(window, tank.x + 3.0, tank.y - 2.0, spec.turret_radius + 1.5, hex_hsla(0x000000, 0.36));
         self.fill_rot_rect(
-            window,
-            tank.x + 3.0,
-            tank.y - 2.0,
-            tank.turret_angle,
-            8.0 - recoil_dist,
-            -3.0,
-            TANK_SPEC.barrel_length - 6.0,
-            7.0,
-            0.0,
-            hex_hsla(0x000000, 0.35),
+            window, tank.x + 3.0, tank.y - 2.0, tank.turret_angle,
+            8.0 - recoil_dist, -3.0, barrel_len - 6.0, 7.0,
+            0.0, hex_hsla(0x000000, 0.35),
         );
 
-        // Gun barrel + highlight + muzzle brake
+        // Gun barrel + armored mantlet + thermal jacket clamp bands + bore evacuator + muzzle reference
+        let barrel_half_w = match style {
+            TankVisualStyle::SovietEarly | TankVisualStyle::T72Series | TankVisualStyle::T80U | TankVisualStyle::T90MProryv => 4.4,
+            TankVisualStyle::Chieftain | TankVisualStyle::Challenger => 4.7,
+            TankVisualStyle::Leopard1 | TankVisualStyle::CenturionVickers => 3.7,
+            TankVisualStyle::M48Patton | TankVisualStyle::M60Patton => 4.0,
+            TankVisualStyle::M60TmSabra | TankVisualStyle::Abrams | TankVisualStyle::Leopard2A4 | TankVisualStyle::Leopard2Arrow | TankVisualStyle::Altay => 4.3,
+        };
+        // Armored gun mantlet shield
         self.fill_rot_rect(
+            window, tank.x, tank.y, tank.turret_angle,
+            13.0 - recoil_dist * 0.25, -(barrel_half_w + 3.4), 9.0, (barrel_half_w + 3.4) * 2.0,
+            turret_lift, palette.hull_dark,
+        );
+        self.stroke_rot_rect(
+            window, tank.x, tank.y, tank.turret_angle,
+            13.0 - recoil_dist * 0.25, -(barrel_half_w + 3.4), 9.0, (barrel_half_w + 3.4) * 2.0,
+            turret_lift, 1.2, hex_hsla(0x0f172a, 0.85),
+        );
+        self.fill_rot_rect(
+            window, tank.x, tank.y, tank.turret_angle,
+            10.0 - recoil_dist, -barrel_half_w, barrel_len - 10.0, barrel_half_w * 2.0,
+            turret_lift, hex_hsla(0x1f252e, 1.0),
+        );
+        self.fill_rot_rect(
+            window, tank.x, tank.y, tank.turret_angle,
+            12.0 - recoil_dist, -barrel_half_w * 0.54, barrel_len - 14.0, barrel_half_w * 1.08,
+            turret_lift, palette.hull_top.opacity(0.62),
+        );
+        {
+            let mut band_pb = PathBuilder::stroke(px((1.3 * self.zoom).max(0.8)));
+            for &bx in &[19.0, 38.0, 44.0] {
+                if bx < barrel_len - 7.0 {
+                    band_pb.move_to(self.w2s_rot(tank.x, tank.y, tank.turret_angle, bx - recoil_dist, -barrel_half_w, turret_lift));
+                    band_pb.line_to(self.w2s_rot(tank.x, tank.y, tank.turret_angle, bx - recoil_dist, barrel_half_w, turret_lift));
+                }
+            }
+            if let Ok(path) = band_pb.build() {
+                window.paint_path(path, hex_hsla(0x0f172a, 0.72));
+            }
+        }
+        // Bore evacuator (fume extractor)
+        let (evac_x, evac_len, evac_w) = match style {
+            TankVisualStyle::SovietEarly | TankVisualStyle::T72Series | TankVisualStyle::T80U | TankVisualStyle::T90MProryv => (29.0, 11.5, 10.8),
+            TankVisualStyle::Chieftain | TankVisualStyle::Challenger => (26.0, 12.8, 12.0),
+            TankVisualStyle::Leopard1 | TankVisualStyle::CenturionVickers => (24.5, 10.5, 9.6),
+            TankVisualStyle::Leopard2Arrow | TankVisualStyle::Altay => (28.5, 11.8, 11.2),
+            _ => (25.5, 11.2, 10.8),
+        };
+        self.fill_rot_rect(window, tank.x, tank.y, tank.turret_angle, evac_x - recoil_dist, -evac_w * 0.5, evac_len, evac_w, turret_lift, palette.hull_dark);
+        self.stroke_rot_rect(window, tank.x, tank.y, tank.turret_angle, evac_x - recoil_dist, -evac_w * 0.5, evac_len, evac_w, turret_lift, 1.2, hex_hsla(0x0f172a, 0.85));
+        // Muzzle reference sensor + tip
+        self.fill_rot_rect(window, tank.x, tank.y, tank.turret_angle, barrel_len - 6.0 - recoil_dist, -barrel_half_w - 0.7, 7.0, barrel_half_w * 2.0 + 1.4, turret_lift, hex_hsla(0x0f172a, 1.0));
+
+        // Authentic Turrets per visual archetype (15 MBT families)
+        self.draw_tank_turret_25d(
             window,
-            tank.x,
-            tank.y,
-            tank.turret_angle,
-            10.0 - recoil_dist,
-            -4.5,
-            TANK_SPEC.barrel_length - 10.0,
-            9.0,
+            tank,
+            style,
+            &palette,
+            realistic_paint,
+            tc,
+            ts,
             turret_lift,
-            hex_hsla(0x1e293b, 1.0),
         );
-        self.fill_rot_rect(
-            window,
-            tank.x,
-            tank.y,
-            tank.turret_angle,
-            12.0 - recoil_dist,
-            -2.5,
-            TANK_SPEC.barrel_length - 14.0,
-            5.0,
-            turret_lift,
-            hex_hsla(0x475569, 1.0),
-        );
-        self.fill_rot_rect(
-            window,
-            tank.x,
-            tank.y,
-            tank.turret_angle,
-            TANK_SPEC.barrel_length - 7.0 - recoil_dist,
-            -5.5,
-            9.0,
-            11.0,
-            turret_lift,
-            hex_hsla(0x0f172a, 1.0),
-        );
-
-        // Angular 7-point armored turret shell
-        let turret_local: [(f32, f32); 7] = [
-            (19.0, -9.0),
-            (19.0, 9.0),
-            (4.0, 16.0),
-            (-17.0, 13.0),
-            (-20.0, 0.0),
-            (-17.0, -13.0),
-            (4.0, -16.0),
-        ];
-        let turret_pts: [Point<Pixels>; 7] = [
-            self.w2s_rot(tank.x, tank.y, tank.turret_angle, turret_local[0].0, turret_local[0].1, turret_lift),
-            self.w2s_rot(tank.x, tank.y, tank.turret_angle, turret_local[1].0, turret_local[1].1, turret_lift),
-            self.w2s_rot(tank.x, tank.y, tank.turret_angle, turret_local[2].0, turret_local[2].1, turret_lift),
-            self.w2s_rot(tank.x, tank.y, tank.turret_angle, turret_local[3].0, turret_local[3].1, turret_lift),
-            self.w2s_rot(tank.x, tank.y, tank.turret_angle, turret_local[4].0, turret_local[4].1, turret_lift),
-            self.w2s_rot(tank.x, tank.y, tank.turret_angle, turret_local[5].0, turret_local[5].1, turret_lift),
-            self.w2s_rot(tank.x, tank.y, tank.turret_angle, turret_local[6].0, turret_local[6].1, turret_lift),
-        ];
-        self.fill_poly(window, &turret_pts, palette.turret);
-        self.stroke_poly(window, &turret_pts, 2.0, hex_hsla(0x0f172a, 0.85));
-
-        // Top turret hatch & cupola via zero-tessellation GPU circular quads!
-        let hatch_c = self.w2s_rot(tank.x, tank.y, tank.turret_angle, -3.0, 0.0, turret_lift);
-        fill_screen_circle_quad(
-            window,
-            hatch_c.x.into(),
-            hatch_c.y.into(),
-            9.0 * self.zoom,
-            palette.hull_top,
-        );
-        let cup_c = self.w2s_rot(tank.x, tank.y, tank.turret_angle, -5.0, -4.0, turret_lift);
-        stroke_screen_circle_quad(
-            window,
-            cup_c.x.into(),
-            cup_c.y.into(),
-            4.2 * self.zoom,
-            (1.6 * self.zoom).max(1.0),
-            palette.accent,
-        );
-
         // 6. Overhead Nameplate + World HP Bar
         if tank.alive {
             let bar_w = 64.0;
@@ -1630,16 +2205,16 @@ impl Canvas25D {
 
             let name_pos = self.w2s(tank.x, by - 11.0);
             let label: SharedString = if is_local {
-                format!("{} (SEN)", tank.name).into()
+                format!("{} · {} (SEN)", tank.name, tank.tank_model.short_label_tr()).into()
             } else {
-                tank.name.clone().into()
+                format!("{} · {}", tank.name, tank.tank_model.short_label_tr()).into()
             };
             paint_centered_pill_text(
                 window,
                 cx,
                 label,
                 name_pos,
-                (11.5 * self.zoom).clamp(9.0, 14.0),
+                (11.0 * self.zoom).clamp(8.5, 13.5),
                 if is_local {
                     hex_hsla(0xf8fafc, 0.96)
                 } else {
@@ -1651,43 +2226,256 @@ impl Canvas25D {
     }
 
     fn draw_shell(&self, window: &mut Window, shell: &ShellSnapshot) {
+        // APFSDS (Sabot) Fin-Stabilized Penetrator Dart!
         let is_bounced = shell.bounces > 0;
         let angle = shell.vy.atan2(shell.vx);
-        let tail_len = if is_bounced { 40.0 } else { 52.0 };
-        let mid_x = shell.x - angle.cos() * (tail_len * 0.45);
-        let mid_y = shell.y - angle.sin() * (tail_len * 0.45);
-        let tail_x = shell.x - angle.cos() * tail_len;
-        let tail_y = shell.y - angle.sin() * tail_len;
+        let c = angle.cos();
+        let s = angle.sin();
 
-        let (outer_col, inner_col) = if is_bounced {
-            (hex_hsla(0x22d3ee, 0.42), hex_hsla(0x67e8f9, 0.96))
-        } else {
-            (hex_hsla(0xfb923c, 0.45), hex_hsla(0xfef08a, 0.98))
+        let (glow_col, core_col, dart_col, fin_col) = match shell.special {
+            SpecialShellKind::HighPen => (
+                hex_hsla(0xf59e0b, 0.45),
+                hex_hsla(0xfef08a, 1.0),
+                hex_hsla(0xfde047, 1.0),
+                hex_hsla(0xd97706, 1.0),
+            ),
+            SpecialShellKind::Ricochet5 => (
+                hex_hsla(0x06b6d4, 0.46),
+                hex_hsla(0x67e8f9, 1.0),
+                hex_hsla(0xcffafe, 1.0),
+                hex_hsla(0x0ea5e9, 1.0),
+            ),
+            SpecialShellKind::TripleShot => (
+                hex_hsla(0xf43f5e, 0.46),
+                hex_hsla(0xfda4af, 1.0),
+                hex_hsla(0xffe4e6, 1.0),
+                hex_hsla(0xe11d48, 1.0),
+            ),
+            SpecialShellKind::Normal if is_bounced => (
+                hex_hsla(0x22d3ee, 0.34),
+                hex_hsla(0x67e8f9, 0.92),
+                hex_hsla(0xe0f2fe, 1.0),
+                hex_hsla(0x38bdf8, 0.95),
+            ),
+            SpecialShellKind::Normal => (
+                hex_hsla(0xfb923c, 0.36),
+                hex_hsla(0xfde047, 0.95),
+                hex_hsla(0xe2e8f0, 1.0),
+                hex_hsla(0x94a3b8, 0.95),
+            ),
         };
 
+        // 1. High-velocity glowing tracer streak trailing behind the dart tail
+        let dart_len = 22.0_f32;
+        let tail_start_x = shell.x - c * (dart_len * 0.85);
+        let tail_start_y = shell.y - s * (dart_len * 0.85);
+        let streak_len = if is_bounced { 34.0 } else { 48.0 };
+        let streak_end_x = tail_start_x - c * streak_len;
+        let streak_end_y = tail_start_y - s * streak_len;
+
         self.stroke_line(
             window,
-            self.w2s(tail_x, tail_y),
-            self.w2s(shell.x, shell.y),
-            if is_bounced { 5.5 } else { 6.5 },
-            outer_col,
+            self.w2s(streak_end_x, streak_end_y),
+            self.w2s(tail_start_x, tail_start_y),
+            if is_bounced { 4.2 } else { 5.0 },
+            glow_col,
         );
         self.stroke_line(
             window,
-            self.w2s(mid_x, mid_y),
-            self.w2s(shell.x, shell.y),
-            if is_bounced { 3.2 } else { 4.0 },
-            inner_col,
+            self.w2s(tail_start_x - c * (streak_len * 0.45), tail_start_y - s * (streak_len * 0.45)),
+            self.w2s(tail_start_x, tail_start_y),
+            2.2,
+            core_col,
         );
 
-        // Hot white AP tip via zero-tessellation GPU circular quad
+        // 2. Swept rear stabilizing delta fins of the APFSDS dart
+        let fin_pts = [
+            self.w2s_rot(shell.x, shell.y, angle, -dart_len * 0.52, 0.0, 0.0),
+            self.w2s_rot(shell.x, shell.y, angle, -dart_len, -5.2, 0.0),
+            self.w2s_rot(shell.x, shell.y, angle, -dart_len * 0.88, 0.0, 0.0),
+            self.w2s_rot(shell.x, shell.y, angle, -dart_len, 5.2, 0.0),
+        ];
+        self.fill_poly(window, &fin_pts, fin_col);
+        self.stroke_poly(window, &fin_pts, 0.9, hex_hsla(0x0f172a, 0.75));
+
+        // 3. Needle-sharp tungsten penetrator dart body (pointed nose cone + slender rod)
+        let dart_pts = [
+            self.w2s_rot(shell.x, shell.y, angle, 5.5, 0.0, 0.0), // sharp nose tip
+            self.w2s_rot(shell.x, shell.y, angle, -2.0, -1.7, 0.0),
+            self.w2s_rot(shell.x, shell.y, angle, -dart_len * 0.92, -1.4, 0.0),
+            self.w2s_rot(shell.x, shell.y, angle, -dart_len * 0.92, 1.4, 0.0),
+            self.w2s_rot(shell.x, shell.y, angle, -2.0, 1.7, 0.0),
+        ];
+        self.fill_poly(window, &dart_pts, dart_col);
+        self.stroke_poly(window, &dart_pts, 0.9, hex_hsla(0x0f172a, 0.7));
+
+        // 4. Hot glowing tracer igniter dot at rear base of dart
+        self.fill_circle_quad(window, tail_start_x, tail_start_y, 2.6, core_col);
+        self.fill_circle_quad(window, tail_start_x, tail_start_y, 1.4, hex_hsla(0xffffff, 1.0));
+    }
+
+    fn draw_supply_drop(
+        &self,
+        window: &mut Window,
+        cx: &mut App,
+        drop: &SupplyDropSnapshot,
+        time: f32,
+    ) {
+        let accent = match drop.item {
+            DropItemKind::HighPenShell => hex_hsla(0xfbbf24, 1.0),
+            DropItemKind::RicochetShell => hex_hsla(0x22d3ee, 1.0),
+            DropItemKind::TripleShot => hex_hsla(0xf43f5e, 1.0),
+            DropItemKind::StealthMine => hex_hsla(0xf87171, 1.0),
+            DropItemKind::Repair => hex_hsla(0x4ade80, 1.0),
+            DropItemKind::Nitro => hex_hsla(0x38bdf8, 1.0),
+        };
+        let pulse = 0.5 + 0.5 * (time * 4.2 + drop.id as f32).sin();
+
+        // Pulsing ground beacon ring
+        self.stroke_circle_quad(
+            window,
+            drop.x,
+            drop.y,
+            24.0 + pulse * 6.0,
+            2.0,
+            accent.opacity(0.45 + pulse * 0.35),
+        );
+        // Contact shadow
+        self.fill_circle_quad(window, drop.x + 3.0, drop.y + 4.0, 18.0, hex_hsla(0x000000, 0.42));
+        // 2.5D military supply crate
+        let s = 15.0;
+        window.paint_quad(fill(
+            self.rect_bounds(drop.x - s, drop.y - s, s * 2.0, s * 2.0),
+            hex_hsla(0x1e293b, 0.96),
+        ));
+        window.paint_quad(fill(
+            self.rect_bounds(drop.x - s, drop.y - s - 4.0, s * 2.0, s * 2.0),
+            hex_hsla(0x334155, 0.98),
+        ));
+        window.paint_quad(quad(
+            self.rect_bounds(drop.x - s, drop.y - s - 4.0, s * 2.0, s * 2.0),
+            Corners::all(px(3.0)),
+            transparent_black(),
+            Edges::all(px((1.8 * self.zoom).max(1.0))),
+            accent,
+            BorderStyle::Solid,
+        ));
+        // Item short code on crate top
+        paint_centered_pill_text(
+            window,
+            cx,
+            drop.item.short_code().into(),
+            self.w2s(drop.x, drop.y - 4.0),
+            (10.0 * self.zoom).clamp(8.0, 12.0),
+            accent,
+            false,
+        );
+    }
+
+    fn draw_stealth_mine(&self, window: &mut Window, mine: &MineSnapshot, time: f32) {
+        let blink = 0.45 + 0.55 * (time * 6.0).sin().abs();
+        let ring_col = if mine.armed {
+            hex_hsla(0xf87171, 0.55 * blink)
+        } else {
+            hex_hsla(0xfbbf24, 0.50)
+        };
+        self.stroke_circle_quad(window, mine.x, mine.y, 16.0, 1.5, ring_col);
+        self.fill_circle_quad(window, mine.x, mine.y, 7.5, hex_hsla(0x1f2937, 0.92));
+        self.stroke_circle_quad(window, mine.x, mine.y, 7.5, 1.3, hex_hsla(0x94a3b8, 0.75));
         self.fill_circle_quad(
             window,
-            shell.x,
-            shell.y,
-            if is_bounced { 3.4 } else { 4.0 },
-            hex_hsla(0xffffff, 1.0),
+            mine.x,
+            mine.y,
+            2.8,
+            if mine.armed {
+                hex_hsla(0xef4444, blink)
+            } else {
+                hex_hsla(0xfbbf24, 0.9)
+            },
         );
+    }
+
+    fn draw_drop_direction_arrows(
+        &self,
+        window: &mut Window,
+        cx: &mut App,
+        drops: &[SupplyDropSnapshot],
+        time: f32,
+    ) {
+        let ox: f32 = self.bounds.origin.x.into();
+        let oy: f32 = self.bounds.origin.y.into();
+        let vw: f32 = self.bounds.size.width.into();
+        let vh: f32 = self.bounds.size.height.into();
+        let cx_screen = ox + vw * 0.5;
+        let cy_screen = oy + vh * 0.5;
+        let pad_x = (vw * 0.5 - 58.0).max(40.0);
+        let pad_y = (vh * 0.5 - 64.0).max(40.0);
+        let pulse = 0.65 + 0.35 * (time * 5.0).sin().abs();
+
+        for drop in drops {
+            let accent = match drop.item {
+                DropItemKind::HighPenShell => hex_hsla(0xfbbf24, 1.0),
+                DropItemKind::RicochetShell => hex_hsla(0x22d3ee, 1.0),
+                DropItemKind::TripleShot => hex_hsla(0xf43f5e, 1.0),
+                DropItemKind::StealthMine => hex_hsla(0xf87171, 1.0),
+                DropItemKind::Repair => hex_hsla(0x4ade80, 1.0),
+                DropItemKind::Nitro => hex_hsla(0x38bdf8, 1.0),
+            };
+            let sp = self.w2s(drop.x, drop.y);
+            let sx: f32 = sp.x.into();
+            let sy: f32 = sp.y.into();
+            let dx = sx - cx_screen;
+            let dy = sy - cy_screen;
+
+            // If the crate is already comfortably visible on-screen, draw a gentle bounce pointer above it
+            if dx.abs() < pad_x - 20.0 && dy.abs() < pad_y - 20.0 {
+                let bob = (time * 6.0).sin() * 4.0;
+                let ay = sy - 30.0 + bob;
+                let tri = [
+                    point(px(sx), px(ay + 9.0)),
+                    point(px(sx - 7.0), px(ay)),
+                    point(px(sx + 7.0), px(ay)),
+                ];
+                self.fill_poly(window, &tri, accent.opacity(pulse));
+                continue;
+            }
+
+            // Off-screen: clamp arrow cleanly onto the viewport border pointing toward the crate!
+            let angle = dy.atan2(dx);
+            let ca = angle.cos();
+            let sa = angle.sin();
+            let tx = if ca.abs() > 1e-4 { pad_x / ca.abs() } else { f32::MAX };
+            let ty = if sa.abs() > 1e-4 { pad_y / sa.abs() } else { f32::MAX };
+            let t = tx.min(ty);
+            let ax = cx_screen + ca * t;
+            let ay = cy_screen + sa * t;
+
+            // Draw crisp directional arrowhead triangle pointing outward toward the crate
+            let tip = point(px(ax + ca * 14.0), px(ay + sa * 14.0));
+            let left = point(
+                px(ax - ca * 7.0 - sa * 9.5),
+                px(ay - sa * 7.0 + ca * 9.5),
+            );
+            let right = point(
+                px(ax - ca * 7.0 + sa * 9.5),
+                px(ay - sa * 7.0 - ca * 9.5),
+            );
+            self.fill_poly(window, &[tip, left, right], accent.opacity(pulse));
+            self.stroke_poly(window, &[tip, left, right], 1.5, hex_hsla(0x0f172a, 0.9));
+
+            // Compact label + distance inside the arrow
+            let dist_m = ((drop.x - self.cam_x).hypot(drop.y - self.cam_y) * 0.25).round() as i32;
+            let label_pt = point(px(ax - ca * 26.0), px(ay - sa * 20.0));
+            paint_centered_pill_text(
+                window,
+                cx,
+                format!("{} {}m", drop.item.short_code(), dist_m).into(),
+                label_pt,
+                10.5,
+                accent,
+                true,
+            );
+        }
     }
 
     fn draw_aim_overlay(&self, window: &mut Window, preview: &ShotPreview) {
@@ -1923,6 +2711,92 @@ pub fn team_accent_color(team: Team) -> Hsla {
             3 => hex_hsla(0xfbbf24, 1.0),
             4 => hex_hsla(0xc084fc, 1.0),
             _ => hex_hsla(0x2dd4bf, 1.0),
+        },
+    }
+}
+
+/// Authentic real-world military paint schemes per tank/nation used in 1v1 and Free-For-All,
+/// while keeping crisp team/player accent colors for HP bars, chevrons, and tactical readability.
+pub fn realistic_tank_palette(model: TankModel, team: Team, alive: bool) -> TankPalette {
+    if !alive {
+        return tank_palette(team, false);
+    }
+    let accent = team_accent_color(team);
+    // Authentic modern desert / special liveries for iconic modern MBTs
+    match model {
+        // US Army CARC Desert Tan (686A) on M1A1 SA & M1A2 SEPv3 Abrams
+        TankModel::UsM1A1Sa | TankModel::UsM1A2Sepv3 => {
+            return TankPalette {
+                hull_dark: hex_hsla(0x7c6a4a, 1.0),
+                hull_main: hex_hsla(0xb09970, 1.0),
+                hull_top: hex_hsla(0xd1bc92, 1.0),
+                turret: hex_hsla(0xbfa87e, 1.0),
+                accent,
+            };
+        }
+        // Modern Russian Army Dark Olive on T-72B3M & T-90M Proryv
+        TankModel::RuT72B3M | TankModel::RuT90MProryv => {
+            return TankPalette {
+                hull_dark: hex_hsla(0x1f2b1e, 1.0),
+                hull_main: hex_hsla(0x31422e, 1.0),
+                hull_top: hex_hsla(0x455c40, 1.0),
+                turret: hex_hsla(0x384b34, 1.0),
+                accent,
+            };
+        }
+        // British Desert/Sand Khaki on Challenger 2 & Challenger 3
+        TankModel::UkChallenger2 | TankModel::UkChallenger3 => {
+            return TankPalette {
+                hull_dark: hex_hsla(0x6c5e42, 1.0),
+                hull_main: hex_hsla(0x9a8762, 1.0),
+                hull_top: hex_hsla(0xbaa67d, 1.0),
+                turret: hex_hsla(0xa7936c, 1.0),
+                accent,
+            };
+        }
+        _ => {}
+    }
+
+    match model.nation() {
+        // Turkish Land Forces (TSK) Anatolian Olive-Khaki
+        Nation::Turkey => TankPalette {
+            hull_dark: hex_hsla(0x323b26, 1.0),
+            hull_main: hex_hsla(0x4c5838, 1.0),
+            hull_top: hex_hsla(0x66744c, 1.0),
+            turret: hex_hsla(0x55623f, 1.0),
+            accent,
+        },
+        // Soviet / Russian 4BO Protective Green
+        Nation::Russia => TankPalette {
+            hull_dark: hex_hsla(0x243321, 1.0),
+            hull_main: hex_hsla(0x384e32, 1.0),
+            hull_top: hex_hsla(0x4d6845, 1.0),
+            turret: hex_hsla(0x405739, 1.0),
+            accent,
+        },
+        // US Army Olive Drab / NATO Green
+        Nation::Usa => TankPalette {
+            hull_dark: hex_hsla(0x3a4028, 1.0),
+            hull_main: hex_hsla(0x555e3c, 1.0),
+            hull_top: hex_hsla(0x6f7a50, 1.0),
+            turret: hex_hsla(0x5d6742, 1.0),
+            accent,
+        },
+        // Bundeswehr NATO Gelboliv / Slate-Olive
+        Nation::Germany => TankPalette {
+            hull_dark: hex_hsla(0x2d332c, 1.0),
+            hull_main: hex_hsla(0x464f44, 1.0),
+            hull_top: hex_hsla(0x5e695b, 1.0),
+            turret: hex_hsla(0x4e584c, 1.0),
+            accent,
+        },
+        // British BAOR Khaki / Bronze Green
+        Nation::Uk => TankPalette {
+            hull_dark: hex_hsla(0x3a3625, 1.0),
+            hull_main: hex_hsla(0x575138, 1.0),
+            hull_top: hex_hsla(0x726b4c, 1.0),
+            turret: hex_hsla(0x605a3f, 1.0),
+            accent,
         },
     }
 }

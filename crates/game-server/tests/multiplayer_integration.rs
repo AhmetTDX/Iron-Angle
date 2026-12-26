@@ -74,6 +74,7 @@ async fn room_creation_join_mode_switching_and_2v2_teams() {
         &ClientMessage::CreateRoom {
             player_name: "Ali".to_string(),
             config: RoomConfig::for_mode(GameMode::OneVsOne),
+            tank_model: Default::default(),
         },
     )
     .await;
@@ -98,6 +99,7 @@ async fn room_creation_join_mode_switching_and_2v2_teams() {
         &ClientMessage::JoinRoom {
             room_code: "NOPE99".to_string(),
             player_name: "Veli".to_string(),
+            tank_model: Default::default(),
         },
     )
     .await;
@@ -112,6 +114,7 @@ async fn room_creation_join_mode_switching_and_2v2_teams() {
         &ClientMessage::JoinRoom {
             room_code: room_code.to_lowercase(),
             player_name: "Veli".to_string(),
+            tank_model: Default::default(),
         },
     )
     .await;
@@ -277,6 +280,7 @@ async fn input_drives_authoritative_snapshot_and_fired_event() {
         &ClientMessage::CreateRoom {
             player_name: "Nişancı".to_string(),
             config: cfg,
+            tank_model: Default::default(),
         },
     )
     .await;
@@ -311,6 +315,7 @@ async fn input_drives_authoritative_snapshot_and_fired_event() {
                 aim_x: start_x + 400.0,
                 aim_y: 550.0,
                 fire: true,
+                use_item: false,
             },
         },
     )
@@ -368,6 +373,7 @@ async fn mid_match_disconnect_converts_player_to_bot_and_migrates_host() {
         &ClientMessage::CreateRoom {
             player_name: "HostTank".to_string(),
             config: RoomConfig::for_mode(GameMode::OneVsOne),
+            tank_model: Default::default(),
         },
     )
     .await;
@@ -386,6 +392,7 @@ async fn mid_match_disconnect_converts_player_to_bot_and_migrates_host() {
         &ClientMessage::JoinRoom {
             room_code,
             player_name: "GuestTank".to_string(),
+            tank_model: Default::default(),
         },
     )
     .await;
@@ -470,6 +477,7 @@ async fn host_permissions_bot_fill_off_and_leave_room() {
         &ClientMessage::CreateRoom {
             player_name: "Host".to_string(),
             config: cfg,
+            tank_model: Default::default(),
         },
     )
     .await;
@@ -492,6 +500,7 @@ async fn host_permissions_bot_fill_off_and_leave_room() {
         &ClientMessage::JoinRoom {
             room_code,
             player_name: "Guest".to_string(),
+            tank_model: Default::default(),
         },
     )
     .await;
@@ -536,6 +545,7 @@ async fn snapshots_stream_at_60hz_every_sim_tick() {
         &ClientMessage::CreateRoom {
             player_name: "Hızlı".to_string(),
             config: RoomConfig::for_mode(GameMode::OneVsOne),
+            tank_model: Default::default(),
         },
     )
     .await;
@@ -584,6 +594,7 @@ async fn fire_latch_fires_once_and_never_sticks_after_release() {
         &ClientMessage::CreateRoom {
             player_name: "TekAtış".to_string(),
             config: cfg,
+            tank_model: Default::default(),
         },
     )
     .await;
@@ -622,6 +633,7 @@ async fn fire_latch_fires_once_and_never_sticks_after_release() {
                 aim_x: 900.0,
                 aim_y: 550.0,
                 fire: true,
+                use_item: false,
             },
         },
     )
@@ -636,6 +648,7 @@ async fn fire_latch_fires_once_and_never_sticks_after_release() {
                 aim_x: 900.0,
                 aim_y: 550.0,
                 fire: false,
+                use_item: false,
             },
         },
     )
@@ -667,8 +680,9 @@ async fn fire_latch_fires_once_and_never_sticks_after_release() {
                             shot_time = Some(snapshot.time);
                         }
                         if let Some(t0) = shot_time {
-                            // Full reload is 2.2s; wait until +2.6s sim time so any stuck fire would trigger.
-                            if snapshot.time >= t0 + 2.6 {
+                            // Wait past full reload (+0.5s buffer) so any stuck fire would trigger.
+                            let reload_window = game_core::config::TANK_SPEC.reload_secs + 0.5;
+                            if snapshot.time >= t0 + reload_window {
                                 observed_reloaded_after_shot = me.reload_timer <= 0.0;
                                 break;
                             }
@@ -832,8 +846,9 @@ async fn udp_two_clients_room_match_60hz_snapshots_fired_and_leave() {
 
     // 1. Host creates 1v1 room over UDP
     host.send_reliable(&ClientMessage::CreateRoom {
-        player_name: "PlayitHost".to_string(),
+        player_name: "UdpHost".to_string(),
         config: RoomConfig::for_mode(GameMode::OneVsOne),
+            tank_model: Default::default(),
     })
     .await;
 
@@ -850,7 +865,8 @@ async fn udp_two_clients_room_match_60hz_snapshots_fired_and_leave() {
     guest
         .send_reliable(&ClientMessage::JoinRoom {
             room_code: room_code.clone(),
-            player_name: "PlayitGuest".to_string(),
+            player_name: "UdpGuest".to_string(),
+            tank_model: Default::default(),
         })
         .await;
 
@@ -899,6 +915,7 @@ async fn udp_two_clients_room_match_60hz_snapshots_fired_and_leave() {
             aim_x: host_start_x + 400.0,
             aim_y: 550.0,
             fire: true,
+            use_item: false,
         },
     })
     .await;
@@ -987,6 +1004,7 @@ async fn tcp_host_and_udp_guest_play_together_in_same_room() {
         &ClientMessage::CreateRoom {
             player_name: "LocalTcpHost".to_string(),
             config: RoomConfig::for_mode(GameMode::OneVsOne),
+            tank_model: Default::default(),
         },
     )
     .await;
@@ -1000,6 +1018,7 @@ async fn tcp_host_and_udp_guest_play_together_in_same_room() {
         .send_reliable(&ClientMessage::JoinRoom {
             room_code,
             player_name: "RemoteUdpFriend".to_string(),
+            tank_model: Default::default(),
         })
         .await;
 

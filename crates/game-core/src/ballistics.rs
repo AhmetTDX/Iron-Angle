@@ -4,7 +4,7 @@ use crate::config::{Obstacle, SHELL_SPEC, TANK_SPEC};
 use crate::math::{
     angle_diff, clamp, deg_to_rad, rad_to_deg, segment_vs_aabb, segment_vs_obb, Vec2,
 };
-use crate::protocol::{ArmorFace, TankSnapshot};
+use crate::protocol::{ArmorFace, SpecialShellKind, TankModel, TankSnapshot};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -52,11 +52,18 @@ pub enum ShotPreview {
     },
 }
 
+/// Flat-shot penetration calibration so same-tier guns cleanly penetrate unangled
+/// front armor (~0°–24°) while proper diamond angling (~30°–40°) reliably ricochets,
+/// matching the classic Iron Angle feel across all 6 tiers.
+const COMBAT_PEN_CALIBRATION: f32 = 1.22;
+
 /// Compute shell penetration after distance falloff and prior ricochet loss.
 pub fn compute_shell_penetration(base_pen: f32, distance_traveled: f32, bounces: u8) -> f32 {
     let bounce_mult = SHELL_SPEC.ricochet_pen_mult.powi(i32::from(bounces));
-    let raw = (base_pen - distance_traveled * SHELL_SPEC.pen_drop_per_unit) * bounce_mult;
-    raw.max(SHELL_SPEC.min_pen * bounce_mult)
+    let calibrated = base_pen * COMBAT_PEN_CALIBRATION;
+    let raw = (calibrated - distance_traveled * SHELL_SPEC.pen_drop_per_unit) * bounce_mult;
+    let min_pen = (base_pen * 1.05).max(80.0);
+    raw.max(min_pen * bounce_mult)
 }
 
 /// Calculate impact angle from outward surface normal in degrees.
@@ -73,14 +80,31 @@ pub fn reflect_vector(dir_x: f32, dir_y: f32, normal_x: f32, normal_y: f32) -> V
     Vec2::new(dir_x - 2.0 * dot * normal_x, dir_y - 2.0 * dot * normal_y)
 }
 
-/// Core armor penetration & ricochet resolver.
-/// Shared between live physics simulation AND tactical aiming overlay.
+/// Core armor penetration & ricochet resolver (default Altay armor & damage).
 pub fn evaluate_armor_impact(
     face: ArmorFace,
     impact_angle_deg: f32,
     shell_pen: f32,
 ) -> ArmorEval {
-    let base_armor = TANK_SPEC.armor_for(face);
+    evaluate_armor_impact_for(
+        TankModel::default(),
+        face,
+        impact_angle_deg,
+        shell_pen,
+        TANK_SPEC.damage,
+    )
+}
+
+/// Core armor penetration & ricochet resolver parameterized by target tank model & shell base damage.
+/// Shared between live physics simulation AND tactical aiming overlay.
+pub fn evaluate_armor_impact_for(
+    target_model: TankModel,
+    face: ArmorFace,
+    impact_angle_deg: f32,
+    shell_pen: f32,
+    base_damage: i32,
+) -> ArmorEval {
+    let base_armor = target_model.spec().armor_for(face);
     let cos_theta = deg_to_rad(impact_angle_deg).cos().max(0.08);
     let effective_armor = base_armor / cos_theta;
 
@@ -105,7 +129,7 @@ pub fn evaluate_armor_impact(
         } else {
             1.0
         };
-        let damage = (SHELL_SPEC.damage as f32 * mult).round() as i32;
+        let damage = (base_damage as f32 * mult).round() as i32;
         return ArmorEval {
             outcome: ImpactOutcome::Penetration,
             bounces_off: false,
@@ -156,13 +180,17 @@ pub fn preview_turret_shot(
     obstacles: &[Obstacle],
     max_range: f32,
 ) -> ShotPreview {
+    let shooter_spec = shooter.tank_model.spec();
     let dir_x = shooter.turret_angle.cos();
     let dir_y = shooter.turret_angle.sin();
-    let start_x = shooter.x + dir_x * TANK_SPEC.barrel_length;
-    let start_y = shooter.y + dir_y * TANK_SPEC.barrel_length;
+    let start_x = shooter.x + dir_x * shooter_spec.barrel_length;
+    let start_y = shooter.y + dir_y * shooter_spec.barrel_length;
 
-    // Check if the barrel itself is clipped inside an obstacle
+    // Check if the barrel itself is clipped inside a solid obstacle (water does not block barrels)
     for o in obstacles {
+        if !o.blocks_shells {
+            continue;
+        }
         if let Some(clip) = segment_vs_aabb(
             shooter.x,
             shooter.y,
@@ -193,6 +221,9 @@ pub fn preview_turret_shot(
     let mut best_obs_t = 1.0_f32;
     let mut obs_hit = None;
     for o in obstacles {
+        if !o.blocks_shells {
+            continue;
+        }
         if let Some(h) = segment_vs_aabb(
             start_x,
             start_y,
@@ -212,7 +243,7 @@ pub fn preview_turret_shot(
 
     let mut best_tank_t = best_obs_t;
     let mut best_tank_hit = None;
-    let mut best_target_id: Option<&str> = None;
+    let mut best_target: Option<&TankSnapshot> = None;
 
     for target in targets {
         if !target.alive || target.id == shooter.id || shooter.team.is_ally_of(target.team) {
@@ -232,20 +263,31 @@ pub fn preview_turret_shot(
             if h.t < best_tank_t {
                 best_tank_t = h.t;
                 best_tank_hit = Some(h);
-                best_target_id = Some(target.id.as_str());
+                best_target = Some(target);
             }
         }
     }
 
-    if let (Some(tank_hit), Some(target_id)) = (best_tank_hit, best_target_id) {
+    if let (Some(tank_hit), Some(target)) = (best_tank_hit, best_target) {
         let travel_dist = tank_hit.t * max_range;
         let impact_angle_deg =
             compute_impact_angle_deg(dir_x, dir_y, tank_hit.world_nx, tank_hit.world_ny);
-        let shell_pen = compute_shell_penetration(SHELL_SPEC.base_pen, travel_dist, 0);
-        let eval = evaluate_armor_impact(tank_hit.face, impact_angle_deg, shell_pen);
+        let base_pen = if shooter.loaded_special_shell == SpecialShellKind::HighPen {
+            shooter_spec.penetration * 1.45
+        } else {
+            shooter_spec.penetration
+        };
+        let shell_pen = compute_shell_penetration(base_pen, travel_dist, 0);
+        let eval = evaluate_armor_impact_for(
+            target.tank_model,
+            tank_hit.face,
+            impact_angle_deg,
+            shell_pen,
+            shooter_spec.damage,
+        );
         let bounce_dir = reflect_vector(dir_x, dir_y, tank_hit.world_nx, tank_hit.world_ny);
         return ShotPreview::Tank {
-            target_id: target_id.to_string(),
+            target_id: target.id.clone(),
             start: Vec2::new(start_x, start_y),
             hit: Vec2::new(tank_hit.hit_x, tank_hit.hit_y),
             normal: Vec2::new(tank_hit.world_nx, tank_hit.world_ny),
@@ -256,7 +298,8 @@ pub fn preview_turret_shot(
 
     if let Some(h) = obs_hit {
         let impact_angle_deg = compute_impact_angle_deg(dir_x, dir_y, h.nx, h.ny);
-        let wall_bounces = impact_angle_deg >= SHELL_SPEC.wall_ricochet_deg;
+        let wall_bounces = shooter.loaded_special_shell == SpecialShellKind::Ricochet5
+            || impact_angle_deg >= SHELL_SPEC.wall_ricochet_deg;
         let bounce_dir = reflect_vector(dir_x, dir_y, h.nx, h.ny);
         return ShotPreview::Obstacle {
             start: Vec2::new(start_x, start_y),

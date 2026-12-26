@@ -1,9 +1,11 @@
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
-use game_core::protocol::{ClientMessage, RoomConfig, ServerMessage, WorldSnapshot};
+use game_core::protocol::{
+    ClientMessage, RoomConfig, RoomListing, ServerMessage, TankModel, WorldSnapshot,
+};
 use game_server::udp::{
     decode_packet, encode_ack, encode_packet, encode_ping, encode_pong,
     is_reliable_client_message, ReliableDeduper, ReliableOutbox, UdpPacket, MAX_UDP_PACKET_SIZE,
@@ -16,7 +18,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 
-/// Transport protocol selectable when joining a remote/LAN/playit.gg server.
+/// Transport protocol selectable when joining a remote or LAN server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportProtocol {
     Udp,
@@ -40,6 +42,7 @@ pub enum NetEvent {
         local_port: Option<u16>,
         auto_start_match: bool,
     },
+    RoomList(Vec<RoomListing>),
     ServerMsg(ServerMessage),
     Disconnected(String),
     Error(String),
@@ -51,11 +54,10 @@ struct ActiveSession {
     embedded_server: Option<ServerHandle>,
 }
 
-/// Thread-safe async network client supporting both native UDP (ideal for
-/// playit.gg free-tier UDP tunnels) and `TCP_NODELAY` WebSockets, plus optional
-/// embedded `game_server` hosting.
+/// Thread-safe async network client supporting both native UDP and `TCP_NODELAY`
+/// WebSockets, plus optional embedded `game_server` hosting.
 pub struct NetClient {
-    runtime: Arc<Runtime>,
+    runtime: OnceLock<Arc<Runtime>>,
     events: Arc<Mutex<VecDeque<NetEvent>>>,
     latest_snapshot: Arc<Mutex<Option<(WorldSnapshot, Instant)>>>,
     session: Arc<Mutex<Option<ActiveSession>>>,
@@ -64,18 +66,26 @@ pub struct NetClient {
 
 impl NetClient {
     pub fn new() -> anyhow::Result<Self> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()?;
-
         Ok(Self {
-            runtime: Arc::new(runtime),
+            runtime: OnceLock::new(),
             events: Arc::new(Mutex::new(VecDeque::new())),
             latest_snapshot: Arc::new(Mutex::new(None)),
             session: Arc::new(Mutex::new(None)),
             connected: Arc::new(Mutex::new(false)),
         })
+    }
+
+    fn runtime_handle(&self) -> tokio::runtime::Handle {
+        let rt = self.runtime.get_or_init(|| {
+            Arc::new(
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .expect("Tokio ağ çalışma zamanı başlatılamadı"),
+            )
+        });
+        rt.handle().clone()
     }
 
     pub fn is_connected(&self) -> bool {
@@ -112,26 +122,39 @@ impl NetClient {
     }
 
     /// Launch a local embedded server and immediately create & start a bot match.
-    pub fn start_singleplayer(&self, player_name: String, mut config: RoomConfig) {
+    pub fn start_singleplayer(
+        &self,
+        player_name: String,
+        mut config: RoomConfig,
+        tank_model: TankModel,
+    ) {
         config.bot_fill = true;
         self.disconnect();
-        self.spawn_host_flow("127.0.0.1:0".to_string(), player_name, config, true);
+        self.spawn_host_flow("127.0.0.1:0".to_string(), player_name, config, tank_model, true);
     }
 
     /// Launch an embedded server listening on LAN (`0.0.0.0:<port>`, both UDP & TCP),
     /// create a room, and open the multiplayer lobby so friends can join.
-    pub fn host_room(&self, port: u16, player_name: String, config: RoomConfig) {
+    pub fn host_room(
+        &self,
+        port: u16,
+        player_name: String,
+        config: RoomConfig,
+        tank_model: TankModel,
+    ) {
         self.disconnect();
         let bind_addr = format!("0.0.0.0:{port}");
-        self.spawn_host_flow(bind_addr, player_name, config, false);
+        self.spawn_host_flow(bind_addr, player_name, config, tank_model, false);
     }
 
-    /// Connect to a remote/LAN/playit.gg server and join an existing room by code.
-    pub fn join_room(
+    /// Connect to a remote/external server and create a new public room on it
+    /// (requires zero port-forwarding for players; immediately appears in the server browser).
+    pub fn create_room_remote(
         &self,
         raw_addr: String,
-        room_code: String,
         player_name: String,
+        config: RoomConfig,
+        tank_model: TankModel,
         protocol: TransportProtocol,
     ) {
         self.disconnect();
@@ -140,11 +163,180 @@ impl NetClient {
         let latest_snapshot = Arc::clone(&self.latest_snapshot);
         let session_slot = Arc::clone(&self.session);
         let connected = Arc::clone(&self.connected);
-        let runtime_handle = self.runtime.handle().clone();
+        let runtime_handle = self.runtime_handle();
+
+        let initial_msg = ClientMessage::CreateRoom {
+            player_name,
+            config,
+            tank_model,
+        };
+
+        match protocol {
+            TransportProtocol::Udp => {
+                let host_port = normalize_udp_host_port(&raw_addr);
+                runtime_handle.spawn(async move {
+                    Self::connect_and_run_udp(
+                        host_port,
+                        initial_msg,
+                        None,
+                        false,
+                        events,
+                        latest_snapshot,
+                        session_slot,
+                        connected,
+                    )
+                    .await;
+                });
+            }
+            TransportProtocol::Tcp => {
+                let ws_url = normalize_ws_url(&raw_addr);
+                runtime_handle.spawn(async move {
+                    Self::connect_and_run_ws(
+                        ws_url,
+                        initial_msg,
+                        None,
+                        false,
+                        events,
+                        latest_snapshot,
+                        session_slot,
+                        connected,
+                    )
+                    .await;
+                });
+            }
+        }
+    }
+
+    /// One-shot query to fetch the live list of open rooms/servers from an external server.
+    /// Automatically falls back between UDP and TCP WebSocket if the primary protocol times out.
+    pub fn fetch_room_list(&self, raw_addr: String, protocol: TransportProtocol) {
+        let events = Arc::clone(&self.events);
+        let runtime_handle = self.runtime_handle();
+
+        runtime_handle.spawn(async move {
+            async fn query_tcp(raw_addr: &str) -> Result<Vec<RoomListing>, String> {
+                let ws_url = normalize_ws_url(raw_addr);
+                let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url)
+                    .await
+                    .map_err(|e| format!("TCP bağlantı hatası ({ws_url}): {e}"))?;
+                let json = serde_json::to_string(&ClientMessage::ListRooms)
+                    .map_err(|e| e.to_string())?;
+                ws.send(Message::Text(json))
+                    .await
+                    .map_err(|e| format!("İstek gönderilemedi: {e}"))?;
+                while let Some(Ok(frame)) = ws.next().await {
+                    if let Message::Text(txt) = frame {
+                        if let Ok(ServerMessage::RoomList { rooms }) =
+                            serde_json::from_str::<ServerMessage>(&txt)
+                        {
+                            let _ = ws.close(None).await;
+                            return Ok(rooms);
+                        }
+                    }
+                }
+                Err("Sunucu oda listesi göndermedi (eski iron-angle-server.exe olabilir).".to_string())
+            }
+
+            async fn query_udp(raw_addr: &str) -> Result<Vec<RoomListing>, String> {
+                let host_port = normalize_udp_host_port(raw_addr);
+                let remote = tokio::net::lookup_host(&host_port)
+                    .await
+                    .map_err(|e| format!("Adres çözümlenemedi ({host_port}): {e}"))?
+                    .find(|a| a.is_ipv4())
+                    .ok_or_else(|| format!("Sunucu bulunamadı: {host_port}"))?;
+                let sock = UdpSocket::bind("0.0.0.0:0")
+                    .await
+                    .map_err(|e| format!("UDP soketi açılamadı: {e}"))?;
+                sock.connect(remote)
+                    .await
+                    .map_err(|e| format!("UDP bağlantı hatası: {e}"))?;
+                let pkt = encode_packet(&UdpPacket::Reliable {
+                    seq: 1,
+                    payload: ClientMessage::ListRooms,
+                })
+                .map_err(|e| e.to_string())?;
+                let _ = sock.send(&pkt).await;
+
+                let mut buf = vec![0u8; MAX_UDP_PACKET_SIZE];
+                loop {
+                    let len = sock
+                        .recv(&mut buf)
+                        .await
+                        .map_err(|e| format!("UDP yanıt alınamadı: {e}"))?;
+                    if let Ok(
+                        UdpPacket::Reliable { payload, .. } | UdpPacket::Unreliable { payload },
+                    ) = decode_packet::<ServerMessage>(&buf[..len])
+                    {
+                        if let ServerMessage::RoomList { rooms } = payload {
+                            return Ok(rooms);
+                        }
+                    }
+                }
+            }
+
+            let primary = match protocol {
+                TransportProtocol::Tcp => {
+                    tokio::time::timeout(Duration::from_millis(2500), query_tcp(&raw_addr)).await
+                }
+                TransportProtocol::Udp => {
+                    tokio::time::timeout(Duration::from_millis(2000), query_udp(&raw_addr)).await
+                }
+            };
+
+            if let Ok(Ok(rooms)) = primary {
+                push_event(&events, NetEvent::RoomList(rooms));
+                return;
+            }
+
+            // Automatic fallback to the other protocol (handles TCP-only or UDP-only servers seamlessly!)
+            let fallback = match protocol {
+                TransportProtocol::Tcp => {
+                    tokio::time::timeout(Duration::from_millis(2000), query_udp(&raw_addr)).await
+                }
+                TransportProtocol::Udp => {
+                    tokio::time::timeout(Duration::from_millis(2500), query_tcp(&raw_addr)).await
+                }
+            };
+
+            match fallback {
+                Ok(Ok(rooms)) => push_event(&events, NetEvent::RoomList(rooms)),
+                _ => {
+                    let primary_err = match primary {
+                        Ok(Err(e)) => e,
+                        _ => format!("Sunucuya ulaşılamadı ({raw_addr})"),
+                    };
+                    push_event(
+                        &events,
+                        NetEvent::Error(format!(
+                            "{primary_err} — Sunucuda güncel iron-angle-server.exe açık mı ve port dışa açık mı?"
+                        )),
+                    );
+                }
+            }
+        });
+    }
+
+    /// Connect to a remote or LAN server and join an existing room by code.
+    pub fn join_room(
+        &self,
+        raw_addr: String,
+        room_code: String,
+        player_name: String,
+        tank_model: TankModel,
+        protocol: TransportProtocol,
+    ) {
+        self.disconnect();
+
+        let events = Arc::clone(&self.events);
+        let latest_snapshot = Arc::clone(&self.latest_snapshot);
+        let session_slot = Arc::clone(&self.session);
+        let connected = Arc::clone(&self.connected);
+        let runtime_handle = self.runtime_handle();
 
         let initial_msg = ClientMessage::JoinRoom {
             room_code: room_code.trim().to_uppercase(),
             player_name,
+            tank_model,
         };
 
         match protocol {
@@ -188,13 +380,14 @@ impl NetClient {
         bind_addr: String,
         player_name: String,
         config: RoomConfig,
+        tank_model: TankModel,
         auto_start_match: bool,
     ) {
         let events = Arc::clone(&self.events);
         let latest_snapshot = Arc::clone(&self.latest_snapshot);
         let session_slot = Arc::clone(&self.session);
         let connected = Arc::clone(&self.connected);
-        let runtime_handle = self.runtime.handle().clone();
+        let runtime_handle = self.runtime_handle();
 
         runtime_handle.spawn(async move {
             let server_res = match game_server::start_server(&bind_addr).await {
@@ -220,6 +413,7 @@ impl NetClient {
             let initial_msg = ClientMessage::CreateRoom {
                 player_name,
                 config,
+                tank_model,
             };
 
             Self::connect_and_run_ws(

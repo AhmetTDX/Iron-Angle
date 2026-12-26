@@ -441,6 +441,9 @@ pub fn resolve_obb_vs_obb(
 
 pub fn has_line_of_sight(x0: f32, y0: f32, x1: f32, y1: f32, obstacles: &[Obstacle]) -> bool {
     for o in obstacles {
+        if !o.blocks_shells {
+            continue;
+        }
         if segment_vs_aabb(x0, y0, x1, y1, o.x, o.y, o.x + o.w, o.y + o.h).is_some() {
             return false;
         }

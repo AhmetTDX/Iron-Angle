@@ -592,23 +592,32 @@ async fn dispatch_client_message(
     current_room: &mut Option<JoinedRoomHandle>,
 ) {
     match msg {
+        ClientMessage::ListRooms => {
+            let rooms = manager.list_rooms().await;
+            client_sink.send_message(&ServerMessage::RoomList { rooms });
+        }
+        ClientMessage::RegisterExternalRoom { listing } => {
+            manager.register_external_room(listing).await;
+        }
         ClientMessage::CreateRoom {
             player_name,
             config,
+            tank_model,
         } => {
             leave_current_room(current_room).await;
             let handle = manager
-                .create_room(player_name, config, client_sink.clone())
+                .create_room(player_name, config, tank_model, client_sink.clone())
                 .await;
             *current_room = Some(handle);
         }
         ClientMessage::JoinRoom {
             room_code,
             player_name,
+            tank_model,
         } => {
             leave_current_room(current_room).await;
             match manager
-                .join_room(&room_code, player_name, client_sink.clone())
+                .join_room(&room_code, player_name, tank_model, client_sink.clone())
                 .await
             {
                 Ok(handle) => {
@@ -626,6 +635,15 @@ async fn dispatch_client_message(
             send_room_cmd(current_room, client_sink, |player_id| RoomCommand::SetTeam {
                 player_id,
                 team,
+            })
+            .await;
+        }
+        ClientMessage::SetTankModel { tank_model } => {
+            send_room_cmd(current_room, client_sink, |player_id| {
+                RoomCommand::SetTankModel {
+                    player_id,
+                    tank_model,
+                }
             })
             .await;
         }
@@ -742,6 +760,7 @@ mod tests {
             payload: ClientMessage::CreateRoom {
                 player_name: "UdpHost".to_string(),
                 config: RoomConfig::for_mode(GameMode::OneVsOne),
+                tank_model: Default::default(),
             },
         })
         .unwrap();
@@ -774,6 +793,7 @@ mod tests {
             payload: ClientMessage::JoinRoom {
                 room_code,
                 player_name: "UdpGuest".to_string(),
+                tank_model: Default::default(),
             },
         })
         .unwrap();

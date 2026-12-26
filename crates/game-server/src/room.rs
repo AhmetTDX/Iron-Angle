@@ -1,13 +1,13 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use game_core::config::FIXED_DT;
 use game_core::engine::{GameSimulation, ParticipantSpec};
 use game_core::protocol::{
     CombatEvent, GameMode, LobbyPlayer, LobbyState, MatchPhase, PlayerInput, RoomConfig,
-    RoundSummary, ServerMessage, Team,
+    RoomListing, RoundSummary, ServerMessage, TankModel, Team,
 };
 use tokio::sync::{mpsc, oneshot, watch, RwLock};
 use tokio::time::{interval, MissedTickBehavior};
@@ -75,12 +75,17 @@ pub enum RoomCommand {
     Join {
         player_id: String,
         player_name: String,
+        tank_model: TankModel,
         client: ClientSink,
         reply: oneshot::Sender<Result<(), (String, String)>>,
     },
     SetTeam {
         player_id: String,
         team: Team,
+    },
+    SetTankModel {
+        player_id: String,
+        tank_model: TankModel,
     },
     SetReady {
         player_id: String,
@@ -115,6 +120,8 @@ pub enum RoomCommand {
 #[derive(Clone)]
 pub struct RoomManager {
     rooms: Arc<RwLock<HashMap<String, mpsc::Sender<RoomCommand>>>>,
+    listings: Arc<RwLock<HashMap<String, RoomListing>>>,
+    external_listings: Arc<RwLock<HashMap<String, (RoomListing, Instant)>>>,
     next_player_id: Arc<AtomicU64>,
     rng_state: Arc<AtomicU64>,
     shutdown_rx: watch::Receiver<bool>,
@@ -129,10 +136,43 @@ impl RoomManager {
             ^ 0xA5A5_5A5A_F0F0_0F0F;
         Self {
             rooms: Arc::new(RwLock::new(HashMap::new())),
+            listings: Arc::new(RwLock::new(HashMap::new())),
+            external_listings: Arc::new(RwLock::new(HashMap::new())),
             next_player_id: Arc::new(AtomicU64::new(1)),
             rng_state: Arc::new(AtomicU64::new(seed.max(1))),
             shutdown_rx,
         }
+    }
+
+    pub async fn list_rooms(&self) -> Vec<RoomListing> {
+        let mut out: Vec<RoomListing> = self.listings.read().await.values().cloned().collect();
+        let now = Instant::now();
+        {
+            let mut ext = self.external_listings.write().await;
+            ext.retain(|_, (_, seen_at)| now.duration_since(*seen_at) < Duration::from_secs(45));
+            for (listing, _) in ext.values() {
+                out.push(listing.clone());
+            }
+        }
+        out.sort_by(|a, b| {
+            a.in_match
+                .cmp(&b.in_match)
+                .then_with(|| b.player_count.cmp(&a.player_count))
+                .then_with(|| a.room_code.cmp(&b.room_code))
+        });
+        out
+    }
+
+    pub async fn register_external_room(&self, listing: RoomListing) {
+        let key = format!(
+            "{}@{}",
+            listing.room_code,
+            listing.connect_addr.as_deref().unwrap_or("")
+        );
+        self.external_listings
+            .write()
+            .await
+            .insert(key, (listing, Instant::now()));
     }
 
     pub fn next_player_id(&self) -> String {
@@ -163,6 +203,7 @@ impl RoomManager {
         &self,
         player_name: String,
         config: RoomConfig,
+        tank_model: TankModel,
         client: ClientSink,
     ) -> JoinedRoomHandle {
         let player_id = self.next_player_id();
@@ -186,8 +227,10 @@ impl RoomManager {
             clean_config,
             player_id.clone(),
             clean_name,
+            tank_model,
             client,
             self.rooms.clone(),
+            self.listings.clone(),
         );
 
         let shutdown_rx = self.shutdown_rx.clone();
@@ -206,6 +249,7 @@ impl RoomManager {
         &self,
         room_code: &str,
         player_name: String,
+        tank_model: TankModel,
         client: ClientSink,
     ) -> Result<JoinedRoomHandle, (String, String)> {
         let normalized_code = room_code.trim().to_uppercase();
@@ -229,6 +273,7 @@ impl RoomManager {
             .send(RoomCommand::Join {
                 player_id: player_id.clone(),
                 player_name: clean_name,
+                tank_model,
                 client,
                 reply: reply_tx,
             })
@@ -258,6 +303,7 @@ struct HumanPlayer {
     id: String,
     name: String,
     team: Team,
+    tank_model: TankModel,
     ready: bool,
     connected: bool,
     sink: Option<ClientSink>,
@@ -266,6 +312,7 @@ struct HumanPlayer {
 struct BufferedInput {
     input: PlayerInput,
     latched_fire: bool,
+    latched_use_item: bool,
 }
 
 struct RoomActor {
@@ -282,16 +329,20 @@ struct RoomActor {
     /// Reusable per-tick input map to avoid heap/String reallocations at 60Hz.
     step_inputs: HashMap<String, PlayerInput>,
     registry: Arc<RwLock<HashMap<String, mpsc::Sender<RoomCommand>>>>,
+    listings: Arc<RwLock<HashMap<String, RoomListing>>>,
 }
 
 impl RoomActor {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         room_code: String,
         config: RoomConfig,
         host_id: String,
         host_name: String,
+        host_tank_model: TankModel,
         host_sink: ClientSink,
         registry: Arc<RwLock<HashMap<String, mpsc::Sender<RoomCommand>>>>,
+        listings: Arc<RwLock<HashMap<String, RoomListing>>>,
     ) -> Self {
         let initial_team = match config.mode {
             GameMode::OneVsOne | GameMode::TwoVsTwo => Team::Blue,
@@ -302,6 +353,7 @@ impl RoomActor {
             id: host_id.clone(),
             name: host_name,
             team: initial_team,
+            tank_model: host_tank_model,
             ready: false,
             connected: true,
             sink: Some(host_sink),
@@ -320,8 +372,10 @@ impl RoomActor {
             latest_inputs: HashMap::with_capacity(6),
             step_inputs: HashMap::with_capacity(6),
             registry,
+            listings,
         };
 
+        actor.publish_listing();
         let lobby = actor.build_lobby_state();
         actor.send_to(
             &actor.host_id,
@@ -390,6 +444,38 @@ impl RoomActor {
 
         let mut rooms = self.registry.write().await;
         rooms.remove(&self.room_code);
+        drop(rooms);
+        self.listings.write().await.remove(&self.room_code);
+    }
+
+    fn publish_listing(&self) {
+        let host_name = self
+            .humans
+            .iter()
+            .find(|p| p.id == self.host_id)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| "Komutan".to_string());
+        let player_count = self.humans.iter().filter(|p| p.connected).count() as u8;
+        let listing = RoomListing {
+            room_code: self.room_code.clone(),
+            host_name,
+            mode: self.config.mode,
+            map: self.config.map,
+            player_count,
+            max_players: self.config.max_players,
+            in_match: self.in_match,
+            drops_enabled: self.config.drops_enabled,
+            connect_addr: None,
+        };
+        if let Ok(mut map) = self.listings.try_write() {
+            map.insert(self.room_code.clone(), listing);
+        } else {
+            let listings = Arc::clone(&self.listings);
+            let code = self.room_code.clone();
+            tokio::spawn(async move {
+                listings.write().await.insert(code, listing);
+            });
+        }
     }
 
     fn should_tick_simulation(&self) -> bool {
@@ -409,14 +495,22 @@ impl RoomActor {
             RoomCommand::Join {
                 player_id,
                 player_name,
+                tank_model,
                 client,
                 reply,
             } => {
-                self.handle_join(player_id, player_name, client, reply);
+                self.handle_join(player_id, player_name, tank_model, client, reply);
                 true
             }
             RoomCommand::SetTeam { player_id, team } => {
                 self.handle_set_team(&player_id, team);
+                true
+            }
+            RoomCommand::SetTankModel {
+                player_id,
+                tank_model,
+            } => {
+                self.handle_set_tank_model(&player_id, tank_model);
                 true
             }
             RoomCommand::SetReady { player_id, ready } => {
@@ -455,6 +549,7 @@ impl RoomActor {
         &mut self,
         player_id: String,
         player_name: String,
+        tank_model: TankModel,
         client: ClientSink,
         reply: oneshot::Sender<Result<(), (String, String)>>,
     ) {
@@ -484,12 +579,14 @@ impl RoomActor {
             id: player_id.clone(),
             name: player_name,
             team,
+            tank_model,
             ready: false,
             connected: true,
             sink: Some(client),
         });
 
         let lobby = self.build_lobby_state();
+        self.publish_listing();
         self.send_to(
             &player_id,
             &ServerMessage::RoomJoined {
@@ -586,6 +683,23 @@ impl RoomActor {
 
         self.humans[idx].team = requested_team;
         self.broadcast_lobby_update();
+    }
+
+    fn handle_set_tank_model(&mut self, player_id: &str, tank_model: TankModel) {
+        if self.in_match {
+            self.send_error(
+                player_id,
+                "match_in_progress",
+                "Maç devam ederken tank modeli değiştirilemez.",
+            );
+            return;
+        }
+        if let Some(player) = self.humans.iter_mut().find(|p| p.id == player_id) {
+            if player.tank_model != tank_model {
+                player.tank_model = tank_model;
+                self.broadcast_lobby_update();
+            }
+        }
     }
 
     fn handle_set_ready(&mut self, player_id: &str, ready: bool) {
@@ -695,6 +809,7 @@ impl RoomActor {
         self.step_inputs.clear();
 
         let lobby = self.build_lobby_state();
+        self.publish_listing();
         self.broadcast_reliable(&ServerMessage::MatchStarted {
             arena,
             lobby,
@@ -715,8 +830,10 @@ impl RoomActor {
                 // WebSocket runs over ordered TCP, so the newest frame is always authoritative
                 // (avoiding stuck `fire: true` if a client ever resets its sequence counter).
                 let prev_fire = buf.latched_fire;
+                let prev_use = buf.latched_use_item;
                 buf.input = input;
                 buf.latched_fire = prev_fire || input.fire;
+                buf.latched_use_item = prev_use || input.use_item;
             }
             None => {
                 self.latest_inputs.insert(
@@ -724,6 +841,7 @@ impl RoomActor {
                     BufferedInput {
                         input,
                         latched_fire: input.fire,
+                        latched_use_item: input.use_item,
                     },
                 );
             }
@@ -855,7 +973,9 @@ impl RoomActor {
         for (id, buf) in &mut self.latest_inputs {
             let mut inp = buf.input;
             inp.fire = inp.fire || buf.latched_fire;
+            inp.use_item = inp.use_item || buf.latched_use_item;
             buf.latched_fire = false;
+            buf.latched_use_item = false;
             if let Some(slot) = self.step_inputs.get_mut(id.as_str()) {
                 *slot = inp;
             } else {
@@ -924,21 +1044,67 @@ impl RoomActor {
                 id: p.id.clone(),
                 name: p.name.clone(),
                 team: p.team,
+                tank_model: p.tank_model,
                 is_bot: false,
+                difficulty: None,
             })
             .collect();
+
+        let target_tier = participants
+            .first()
+            .map(|p| p.tank_model.tier())
+            .unwrap_or(6);
+        let primary_nation = participants.first().map(|p| p.tank_model.nation());
 
         let mut bots: Vec<ParticipantSpec> = Vec::new();
         let mut bot_index: usize = 0;
 
+        // 1. Add user-configured custom bots first (exact tank, difficulty, and team!)
+        for custom in &self.config.custom_bots {
+            if participants.len() >= 6 {
+                break;
+            }
+            let team = match self.config.mode {
+                GameMode::FreeForAll => {
+                    let next_slot = (0u8..6)
+                        .find(|&s| !participants.iter().any(|p| p.team == Team::Free(s)))
+                        .unwrap_or((participants.len() as u8).min(5));
+                    Team::Free(next_slot)
+                }
+                GameMode::OneVsOne | GameMode::TwoVsTwo => match custom.team {
+                    Team::Blue => Team::Blue,
+                    _ => Team::Red,
+                },
+            };
+            bot_index += 1;
+            let bot = ParticipantSpec {
+                id: format!("bot_{bot_index}"),
+                name: if custom.name.trim().is_empty() {
+                    BOT_NAMES[(bot_index - 1) % BOT_NAMES.len()].to_string()
+                } else {
+                    custom.name.clone()
+                },
+                team,
+                tank_model: custom.tank_model,
+                is_bot: true,
+                difficulty: Some(custom.difficulty),
+            };
+            participants.push(bot.clone());
+            bots.push(bot);
+        }
+
         let mut make_bot = |team: Team| -> ParticipantSpec {
             let name = BOT_NAMES[bot_index % BOT_NAMES.len()].to_string();
+            let tank_model =
+                TankModel::for_bot_matching(target_tier, primary_nation, bot_index);
             bot_index += 1;
             ParticipantSpec {
                 id: format!("bot_{bot_index}"),
                 name,
                 team,
+                tank_model,
                 is_bot: true,
+                difficulty: Some(self.config.difficulty),
             }
         };
 
@@ -1132,6 +1298,7 @@ impl RoomActor {
                 id: p.id.clone(),
                 name: p.name.clone(),
                 team: p.team,
+                tank_model: p.tank_model,
                 ready: p.ready,
                 is_host: p.id == self.host_id,
                 is_bot: !p.connected,
@@ -1145,6 +1312,7 @@ impl RoomActor {
                     id: bot.id.clone(),
                     name: bot.name.clone(),
                     team: bot.team,
+                    tank_model: bot.tank_model,
                     ready: true,
                     is_host: false,
                     is_bot: true,
@@ -1164,6 +1332,7 @@ impl RoomActor {
     }
 
     fn broadcast_lobby_update(&self) {
+        self.publish_listing();
         let lobby = self.build_lobby_state();
         self.broadcast_reliable(&ServerMessage::LobbyUpdate { lobby });
     }
@@ -1246,6 +1415,10 @@ fn sanitize_config(mut config: RoomConfig) -> RoomConfig {
         config.max_players = mode_max;
     } else {
         config.max_players = config.max_players.clamp(2, mode_max);
+    }
+    config.drop_interval_secs = config.drop_interval_secs.clamp(5, 300);
+    if config.custom_bots.len() > 5 {
+        config.custom_bots.truncate(5);
     }
     config
 }

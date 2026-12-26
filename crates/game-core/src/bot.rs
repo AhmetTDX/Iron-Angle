@@ -1,6 +1,6 @@
 use std::f32::consts::PI;
 
-use crate::config::{Obstacle, SHELL_SPEC, TANK_SPEC};
+use crate::config::{Obstacle, TANK_SPEC};
 use crate::math::{
     angle_diff, clamp, deg_to_rad, dist, has_line_of_sight, normalize_angle, segment_vs_aabb,
     segment_vs_obb, Vec2,
@@ -20,28 +20,28 @@ struct DifficultyProfile {
 fn profile_for(difficulty: Difficulty) -> DifficultyProfile {
     match difficulty {
         Difficulty::Easy => DifficultyProfile {
-            ideal_angle_deg: 20.0, // Weak angling so player can penetrate easily
+            ideal_angle_deg: 22.0, // Light angling so player can penetrate with clean shots
             lead_factor: 0.25,
             aim_jitter_rad: 0.085,
             fire_alignment_rad: 0.14,
             reaction_interval: 0.45,
-            wiggle_amp_deg: 5.0,
+            wiggle_amp_deg: 4.0,
         },
         Difficulty::Medium => DifficultyProfile {
-            ideal_angle_deg: 37.0, // Strong diamond angling (~131mm effective front!)
+            ideal_angle_deg: 30.0, // Tactical 25°–35° diamond angling to bounce incoming AP
             lead_factor: 0.65,
             aim_jitter_rad: 0.032,
             fire_alignment_rad: 0.075,
             reaction_interval: 0.22,
-            wiggle_amp_deg: 9.0,
+            wiggle_amp_deg: 5.0,
         },
         Difficulty::Hard => DifficultyProfile {
-            ideal_angle_deg: 40.0, // Sharp tactical diamond angling + responsive sidescrape
+            ideal_angle_deg: 34.0, // Sharp ~30°–35° tactical diamond angling + sidescrape
             lead_factor: 0.92,
             aim_jitter_rad: 0.01,
             fire_alignment_rad: 0.045,
             reaction_interval: 0.10,
-            wiggle_amp_deg: 12.0,
+            wiggle_amp_deg: 6.0,
         },
     }
 }
@@ -246,7 +246,8 @@ pub fn compute_bot_input(
         brain.aim_offset = wave * profile.aim_jitter_rad;
     }
 
-    let travel_time = (distance / SHELL_SPEC.speed) * profile.lead_factor;
+    let bot_spec = bot.tank_model.spec();
+    let travel_time = (distance / bot_spec.shell_speed) * profile.lead_factor;
     let lead_x = target.x + target.vx * travel_time;
     let lead_y = target.y + target.vy * travel_time;
     let lead_angle = (lead_y - bot.y).atan2(lead_x - bot.x) + brain.aim_offset;
@@ -393,8 +394,8 @@ pub fn compute_bot_input(
 
     // Decide when to fire
     let turret_aim_err = angle_diff(bot.turret_angle, lead_angle).abs();
-    let muzzle_x = bot.x + bot.turret_angle.cos() * TANK_SPEC.barrel_length;
-    let muzzle_y = bot.y + bot.turret_angle.sin() * TANK_SPEC.barrel_length;
+    let muzzle_x = bot.x + bot.turret_angle.cos() * bot_spec.barrel_length;
+    let muzzle_y = bot.y + bot.turret_angle.sin() * bot_spec.barrel_length;
     let mut clear_shot =
         los && has_line_of_sight(muzzle_x, muzzle_y, target.x, target.y, obstacles);
 
@@ -433,6 +434,7 @@ pub fn compute_bot_input(
             aim_x,
             aim_y,
             fire,
+            use_item: false,
         },
         ai_label,
     )

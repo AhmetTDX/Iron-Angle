@@ -1,12 +1,13 @@
 use std::f32::consts::PI;
 
 use game_core::ballistics::{
-    compute_shell_penetration, evaluate_armor_impact, ImpactOutcome, ShotPreview,
+    compute_shell_penetration, evaluate_armor_impact_for, ImpactOutcome, ShotPreview,
 };
 use game_core::config::{SHELL_SPEC, TANK_SPEC};
 use game_core::math::{angle_diff, clamp, rad_to_deg};
 use game_core::protocol::{
-    ArmorFace, GameMode, MatchPhase, RoundSummary, TankSnapshot, Team, Winner, WorldSnapshot,
+    ActiveItemKind, ArmorFace, GameMode, MatchPhase, RoundSummary, SpecialShellKind, TankSnapshot,
+    Team, Winner, WorldSnapshot,
 };
 use gpui::prelude::*;
 use gpui::{
@@ -121,12 +122,14 @@ fn render_1v1_left_card(local_tank: Option<&TankSnapshot>) -> impl IntoElement {
         return div().w(px(330.0));
     };
     let accent = team_accent_color(tank.team);
+    let spec = tank.tank_model.spec();
     let hp_ratio = clamp(tank.hp as f32 / tank.max_hp.max(1) as f32, 0.0, 1.0);
-    let reload_ratio = clamp(1.0 - tank.reload_timer / TANK_SPEC.reload_time, 0.0, 1.0);
+    let reload_ratio = clamp(1.0 - tank.reload_timer / spec.reload_secs, 0.0, 1.0);
     let reload_ready = tank.reload_timer <= 0.02;
 
     panel_box()
-        .w(px(300.0))
+        .w(px(315.0))
+        .border_color(accent.opacity(0.36))
         .flex()
         .flex_col()
         .gap(px(7.0))
@@ -141,25 +144,29 @@ fn render_1v1_left_card(local_tank: Option<&TankSnapshot>) -> impl IntoElement {
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(7.0))
+                        .gap(px(6.0))
                         .child(badge_pill("SEN", accent))
                         .child(
                             div()
                                 .text_size(px(13.0))
-                                .font_weight(gpui::FontWeight::BOLD)
+                                .font_weight(gpui::FontWeight::EXTRA_BOLD)
                                 .text_color(rgb(0xf8fafc))
                                 .child(tank.name.clone()),
-                        ),
+                        )
+                        .child(badge_pill(
+                            tank.tank_model.short_label_tr(),
+                            hex_hsla(0x94a3b8, 1.0),
+                        )),
                 )
                 .child(
                     div()
                         .text_size(px(12.0))
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(rgb(0x94a3b8))
+                        .font_weight(gpui::FontWeight::EXTRA_BOLD)
+                        .text_color(rgb(0xe2e8f0))
                         .child(format!("{} / {}", tank.hp.max(0), tank.max_hp)),
                 ),
         )
-        .child(progress_bar(hp_ratio, accent, 10.0))
+        .child(progress_bar(hp_ratio, accent, 11.0))
         .child(
             div()
                 .flex()
@@ -217,7 +224,8 @@ fn render_1v1_right_card(opponent: Option<&TankSnapshot>) -> impl IntoElement {
     };
 
     panel_box()
-        .w(px(300.0))
+        .w(px(315.0))
+        .border_color(accent.opacity(0.36))
         .flex()
         .flex_col()
         .gap(px(7.0))
@@ -230,8 +238,8 @@ fn render_1v1_right_card(opponent: Option<&TankSnapshot>) -> impl IntoElement {
                 .child(
                     div()
                         .text_size(px(12.0))
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(rgb(0x94a3b8))
+                        .font_weight(gpui::FontWeight::EXTRA_BOLD)
+                        .text_color(rgb(0xe2e8f0))
                         .child(format!("{} / {}", tank.hp.max(0), tank.max_hp)),
                 )
                 .child(
@@ -239,11 +247,15 @@ fn render_1v1_right_card(opponent: Option<&TankSnapshot>) -> impl IntoElement {
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(7.0))
+                        .gap(px(6.0))
+                        .child(badge_pill(
+                            tank.tank_model.short_label_tr(),
+                            hex_hsla(0x94a3b8, 1.0),
+                        ))
                         .child(
                             div()
                                 .text_size(px(13.0))
-                                .font_weight(gpui::FontWeight::BOLD)
+                                .font_weight(gpui::FontWeight::EXTRA_BOLD)
                                 .text_color(rgb(0xf8fafc))
                                 .child(tank.name.clone()),
                         )
@@ -356,7 +368,7 @@ fn render_2v2_team_card(
 
     if show_reload_if_member {
         if let Some(me) = local_in_team {
-            let reload_ratio = clamp(1.0 - me.reload_timer / TANK_SPEC.reload_time, 0.0, 1.0);
+            let reload_ratio = clamp(1.0 - me.reload_timer / me.tank_model.spec().reload_secs, 0.0, 1.0);
             let ready = me.reload_timer <= 0.02;
             card = card.child(
                 div()
@@ -528,11 +540,19 @@ fn render_center_scoreboard(
                         .text_size(px(10.0))
                         .font_weight(gpui::FontWeight::EXTRA_BOLD)
                         .text_color(rgb(0x94a3b8))
-                        .child(format!(
-                            "{}  ·  TUR {}",
-                            snapshot.mode.label_tr().to_uppercase(),
-                            snapshot.round
-                        )),
+                        .child({
+                            let map_lbl = app
+                                .arena
+                                .as_ref()
+                                .map(|a| a.map.label_tr().to_uppercase())
+                                .unwrap_or_else(|| "ARENA".to_string());
+                            format!(
+                                "{}  ·  {}  ·  TUR {}",
+                                map_lbl,
+                                snapshot.mode.label_tr().to_uppercase(),
+                                snapshot.round
+                            )
+                        }),
                 )
                 .child(
                     div()
@@ -580,6 +600,105 @@ fn render_center_scoreboard(
                 .child(format!("HAYATTA: {} / {}", alive_count, total_count))
                 .into_any_element()
         })
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .when(snapshot.drops_enabled, |this| {
+                    let drop_active = !snapshot.drops.is_empty();
+                    let secs = snapshot.next_drop_timer.ceil() as u32;
+                    let label = if drop_active {
+                        format!("📦 DROP SAHADA! ({}s)", secs)
+                    } else {
+                        format!("📦 DROP: {}s", secs)
+                    };
+                    this.child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(2.5))
+                            .rounded(px(6.0))
+                            .bg(if drop_active {
+                                hex_hsla(0xf59e0b, 0.24)
+                            } else {
+                                hex_hsla(0xfbbf24, 0.12)
+                            })
+                            .border_1()
+                            .border_color(if drop_active {
+                                hex_hsla(0xfbbf24, 0.85)
+                            } else {
+                                hex_hsla(0xfbbf24, 0.42)
+                            })
+                            .text_size(px(10.5))
+                            .font_weight(gpui::FontWeight::BLACK)
+                            .text_color(rgb(0xfde68a))
+                            .child(label),
+                    )
+                })
+                .when_some(
+                    app.local_player_id
+                        .as_deref()
+                        .and_then(|id| snapshot.tanks.iter().find(|t| t.id == id && t.alive)),
+                    |this, me| {
+                        this.when(me.loaded_special_shell != SpecialShellKind::Normal, |d| {
+                            let (txt, col) = match me.loaded_special_shell {
+                                SpecialShellKind::HighPen => ("⚡ 1x ÖZEL MERMİ (Yüksek Deliş)", hex_hsla(0xfbbf24, 1.0)),
+                                SpecialShellKind::Ricochet5 => ("✦ 1x SEKEN MERMİ (5x Duvar)", hex_hsla(0x22d3ee, 1.0)),
+                                SpecialShellKind::TripleShot => ("⚡ 1x 3'LÜ MERMİ (Üçlü Atış)", hex_hsla(0xf43f5e, 1.0)),
+                                SpecialShellKind::Normal => ("", hex_hsla(0xffffff, 1.0)),
+                            };
+                            d.child(
+                                div()
+                                    .px(px(7.5))
+                                    .py(px(2.5))
+                                    .rounded(px(6.0))
+                                    .bg(col.opacity(0.18))
+                                    .border_1()
+                                    .border_color(col.opacity(0.75))
+                                    .text_size(px(10.0))
+                                    .font_weight(gpui::FontWeight::BLACK)
+                                    .text_color(col)
+                                    .child(txt),
+                            )
+                        })
+                        .when_some(me.active_item, |d, item| {
+                            let (txt, col) = match item {
+                                ActiveItemKind::StealthMine => ("💣 GİZLİ MAYIN [E]", hex_hsla(0xf87171, 1.0)),
+                                ActiveItemKind::Nitro => ("🔥 NİTRO [E]", hex_hsla(0x38bdf8, 1.0)),
+                            };
+                            d.child(
+                                div()
+                                    .px(px(7.5))
+                                    .py(px(2.5))
+                                    .rounded(px(6.0))
+                                    .bg(col.opacity(0.18))
+                                    .border_1()
+                                    .border_color(col.opacity(0.75))
+                                    .text_size(px(10.0))
+                                    .font_weight(gpui::FontWeight::BLACK)
+                                    .text_color(col)
+                                    .child(txt),
+                            )
+                        })
+                        .when(me.nitro_timer > 0.05, |d| {
+                            d.child(
+                                div()
+                                    .px(px(7.5))
+                                    .py(px(2.5))
+                                    .rounded(px(6.0))
+                                    .bg(hex_hsla(0x38bdf8, 0.25))
+                                    .border_1()
+                                    .border_color(hex_hsla(0x67e8f9, 0.9))
+                                    .text_size(px(10.0))
+                                    .font_weight(gpui::FontWeight::BLACK)
+                                    .text_color(rgb(0xbae6fd))
+                                    .child(format!("🔥 NİTRO {:.1}s", me.nitro_timer)),
+                            )
+                        })
+                    },
+                ),
+        )
         .child(
             div()
                 .flex()
@@ -670,15 +789,34 @@ fn render_armor_compass_widget(
             let abs_deg = rad_to_deg(rel).abs();
 
             let range = (enemy.x - me.x).hypot(enemy.y - me.y);
-            let enemy_pen = compute_shell_penetration(SHELL_SPEC.base_pen, range, 0);
+            let enemy_spec = enemy.tank_model.spec();
+            let enemy_pen = compute_shell_penetration(enemy_spec.penetration, range, 0);
 
             let front_angle = abs_deg.min(90.0);
             let side_angle = (90.0 - abs_deg).abs();
             let rear_angle = (180.0 - abs_deg).max(0.0);
 
-            let front_eval = evaluate_armor_impact(ArmorFace::Front, front_angle, enemy_pen);
-            let side_eval = evaluate_armor_impact(ArmorFace::Side, side_angle, enemy_pen);
-            let rear_eval = evaluate_armor_impact(ArmorFace::Rear, rear_angle, enemy_pen);
+            let front_eval = evaluate_armor_impact_for(
+                me.tank_model,
+                ArmorFace::Front,
+                front_angle,
+                enemy_pen,
+                enemy_spec.damage,
+            );
+            let side_eval = evaluate_armor_impact_for(
+                me.tank_model,
+                ArmorFace::Side,
+                side_angle,
+                enemy_pen,
+                enemy_spec.damage,
+            );
+            let rear_eval = evaluate_armor_impact_for(
+                me.tank_model,
+                ArmorFace::Rear,
+                rear_angle,
+                enemy_pen,
+                enemy_spec.damage,
+            );
 
             let plate_color = |outcome: ImpactOutcome, exposed: bool| -> Hsla {
                 if !exposed {
@@ -834,12 +972,24 @@ fn render_armor_compass_widget(
             ),
         )
         .child(badge_pill(&angle_text, angle_color))
-        .child(
+        .child({
+            let spec = local_tank
+                .map(|t| t.tank_model.spec())
+                .unwrap_or(TANK_SPEC);
+            let model_name = local_tank
+                .map(|t| t.tank_model.short_label_tr())
+                .unwrap_or(TANK_SPEC.name);
             div()
                 .text_size(px(10.0))
                 .text_color(rgb(0x94a3b8))
-                .child("Ön 105 · Yan 60 · Arka 32mm"),
-        )
+                .child(format!(
+                    "{} · {}/{}/{}mm",
+                    model_name,
+                    spec.armor_front as i32,
+                    spec.armor_side as i32,
+                    spec.armor_rear as i32
+                ))
+        })
 }
 
 fn render_bottom_center(
@@ -1217,23 +1367,23 @@ fn paint_screen_line(
 
 fn panel_box() -> gpui::Div {
     div()
-        .bg(hex_hsla(0x0f141b, 0.88))
+        .bg(hex_hsla(0x0b111b, 0.90))
         .border_1()
-        .border_color(hex_hsla(0x94a3b8, 0.24))
-        .rounded(px(10.0))
-        .px(px(12.0))
-        .py(px(9.0))
+        .border_color(hex_hsla(0x94a3b8, 0.26))
+        .rounded(px(12.0))
+        .px(px(13.0))
+        .py(px(10.0))
 }
 
 fn badge_pill(label: &str, color: Hsla) -> gpui::Div {
     div()
         .px(px(7.0))
         .py(px(2.0))
-        .rounded(px(5.0))
-        .bg(color.opacity(0.18))
+        .rounded(px(6.0))
+        .bg(color.opacity(0.16))
         .border_1()
-        .border_color(color.opacity(0.45))
-        .text_size(px(10.5))
+        .border_color(color.opacity(0.48))
+        .text_size(px(10.0))
         .font_weight(gpui::FontWeight::EXTRA_BOLD)
         .text_color(color)
         .child(label.to_string())
@@ -1245,7 +1395,9 @@ fn progress_bar(ratio: f32, color: Hsla, height: f32) -> gpui::Div {
         .w_full()
         .h(px(height))
         .rounded(px(99.0))
-        .bg(hex_hsla(0xffffff, 0.08))
+        .bg(hex_hsla(0x020617, 0.72))
+        .border_1()
+        .border_color(hex_hsla(0x94a3b8, 0.16))
         .overflow_hidden()
         .child(
             div()
