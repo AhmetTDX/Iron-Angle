@@ -1,13 +1,18 @@
-use game_core::protocol::{ClientMessage, Difficulty, GameMode, LobbyState, MapId, Nation, TankModel, Team};
+use game_core::protocol::{
+    ClientMessage, Difficulty, GameMode, GuidanceKind, LobbyState, MapId, Nation, TankClass,
+    TankModel, Team,
+};
 use gpui::prelude::*;
 use gpui::{div, px, rgb, Context, Hsla, IntoElement, MouseButton};
 
 use crate::canvas_25d::{hex_hsla, team_accent_color};
 use crate::net_client::TransportProtocol;
-use crate::{ActiveTextField, CopiedTarget, IronAngleApp};
+use crate::{ActiveTextField, BotPickerTarget, CopiedTarget, IronAngleApp};
 
 #[path = "menu_tabs.rs"]
 mod menu_tabs;
+#[path = "squad_lobby.rs"]
+mod squad_lobby;
 
 pub fn render_main_menu(
     app: &IronAngleApp,
@@ -17,6 +22,15 @@ pub fn render_main_menu(
     menu_tabs::render_tabbed_main_menu(app, is_fullscreen, cx)
 }
 pub fn render_lobby_waiting_room(
+    app: &IronAngleApp,
+    lobby: &LobbyState,
+    is_fullscreen: bool,
+    cx: &mut Context<IronAngleApp>,
+) -> impl IntoElement {
+    squad_lobby::render_squad_waiting_room(app, lobby, is_fullscreen, cx)
+}
+#[allow(dead_code)]
+fn _legacy_render_lobby_waiting_room(
     app: &IronAngleApp,
     lobby: &LobbyState,
     is_fullscreen: bool,
@@ -387,6 +401,321 @@ pub fn render_lobby_waiting_room(
                                     } else {
                                         btn
                                     })
+                                })
+                                .child({
+                                    let mut next_cfg = lobby.config.clone();
+                                    next_cfg.bouncy_walls = !next_cfg.bouncy_walls;
+                                    let btn = rule_toggle_btn(
+                                        if lobby.config.bouncy_walls {
+                                            "Sektiren Duvar: AÇIK"
+                                        } else {
+                                            "Sektiren Duvar: KAPALI"
+                                        },
+                                        lobby.config.bouncy_walls,
+                                        hex_hsla(0xa855f7, 1.0),
+                                        is_host,
+                                    );
+                                    if is_host {
+                                        btn.on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, _| {
+                                                this.net.send(ClientMessage::UpdateConfig {
+                                                    config: next_cfg.clone(),
+                                                });
+                                            }),
+                                        )
+                                    } else {
+                                        btn
+                                    }
+                                })
+                                .when(lobby.config.bouncy_walls, |this| {
+                                    let mut next_cfg = lobby.config.clone();
+                                    next_cfg.wall_bounce_limit = match next_cfg.wall_bounce_limit {
+                                        0..=2 => 3,
+                                        3..=4 => 5,
+                                        5..=7 => 8,
+                                        8..=11 => 12,
+                                        _ => 2,
+                                    };
+                                    let btn = rule_toggle_btn(
+                                        &format!("Sekme: {}x", lobby.config.wall_bounce_limit),
+                                        true,
+                                        hex_hsla(0xc084fc, 1.0),
+                                        is_host,
+                                    );
+                                    this.child(if is_host {
+                                        btn.on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, _| {
+                                                this.net.send(ClientMessage::UpdateConfig {
+                                                    config: next_cfg.clone(),
+                                                });
+                                            }),
+                                        )
+                                    } else {
+                                        btn
+                                    })
+                                }),
+                        )
+                        // Row 4: Custom Bot Roster inside ODA AYARLARI (Add Bot + Name/Team/Difficulty/Nation/Vehicle)
+                        .child(
+                            div()
+                                .w_full()
+                                .pt(px(6.0))
+                                .border_t_1()
+                                .border_color(hex_hsla(0x94a3b8, 0.16))
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(field_label(&format!(
+                                            "ÖZEL BOTLAR ({} / 5)",
+                                            lobby.config.custom_bots.len()
+                                        )))
+                                        .when(is_host, |this| {
+                                            this.child(
+                                                div()
+                                                    .px(px(10.0))
+                                                    .py(px(4.5))
+                                                    .rounded(px(6.0))
+                                                    .cursor_pointer()
+                                                    .bg(hex_hsla(0x22c55e, 0.22))
+                                                    .border_1()
+                                                    .border_color(hex_hsla(0x22c55e, 0.65))
+                                                    .text_size(px(10.5))
+                                                    .font_weight(gpui::FontWeight::EXTRA_BOLD)
+                                                    .text_color(rgb(0x86efac))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.lobby_add_custom_bot();
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                                    .child("+ Bot Ekle"),
+                                            )
+                                        }),
+                                )
+                                .when(!lobby.config.custom_bots.is_empty(), |this| {
+                                    let is_team_mode = lobby.config.mode.is_team_mode();
+                                    this.children(lobby.config.custom_bots.iter().enumerate().map(|(idx, bot)| {
+                                        let spec = bot.tank_model.spec();
+                                        let team_accent = match bot.team {
+                                            Team::Blue => hex_hsla(0x38bdf8, 1.0),
+                                            Team::Red => hex_hsla(0xf87171, 1.0),
+                                            Team::Free(_) => hex_hsla(0xfbbf24, 1.0),
+                                        };
+                                        let team_lbl = if is_team_mode {
+                                            match bot.team {
+                                                Team::Blue => "Mavi",
+                                                _ => "Kırmızı",
+                                            }
+                                        } else {
+                                            "FFA"
+                                        };
+                                        let name_active = app.active_field == Some(ActiveTextField::LobbyBotName(idx));
+                                        let name_sel = app.field_select_all && name_active;
+                                        let name_display = if bot.name.is_empty() && !name_active {
+                                            format!("Bot {}", idx + 1)
+                                        } else if name_active && !name_sel {
+                                            format!("{}|", bot.name)
+                                        } else {
+                                            bot.name.clone()
+                                        };
+                                        let veh_lbl = if spec.atgm.is_some() {
+                                            format!("T{} {} [ATGM] ▾", spec.tier, spec.name)
+                                        } else {
+                                            format!("T{} {} ▾", spec.tier, spec.name)
+                                        };
+                                        let nation_open = app.active_bot_picker == Some(BotPickerTarget::LobbyNation(idx));
+                                        let vehicle_open = app.active_bot_picker == Some(BotPickerTarget::LobbyVehicle(idx));
+                                        div()
+                                            .w_full()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(5.0))
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .px(px(8.0))
+                                                    .py(px(5.0))
+                                                    .rounded(px(7.0))
+                                                    .bg(hex_hsla(0x111722, 0.92))
+                                                    .border_1()
+                                                    .border_color(if nation_open || vehicle_open {
+                                                        hex_hsla(0x22d3ee, 0.55)
+                                                    } else {
+                                                        hex_hsla(0x94a3b8, 0.20)
+                                                    })
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(6.0))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .gap(px(6.0))
+                                                            .child({
+                                                                let name_box = div()
+                                                                    .w(px(110.0))
+                                                                    .px(px(7.0))
+                                                                    .py(px(3.5))
+                                                                    .rounded(px(5.0))
+                                                                    .bg(if name_sel {
+                                                                        hex_hsla(0x0284c7, 0.35)
+                                                                    } else {
+                                                                        hex_hsla(0x0b1017, 0.95)
+                                                                    })
+                                                                    .border_1()
+                                                                    .border_color(if name_active {
+                                                                        hex_hsla(0x22d3ee, 0.85)
+                                                                    } else {
+                                                                        hex_hsla(0x94a3b8, 0.25)
+                                                                    })
+                                                                    .text_size(px(11.0))
+                                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                                    .text_color(rgb(0xf8fafc))
+                                                                    .child(name_display);
+                                                                if is_host {
+                                                                    name_box.cursor_pointer().on_mouse_down(
+                                                                        MouseButton::Left,
+                                                                        cx.listener(move |this, _, window, cx| {
+                                                                            this.active_field = Some(ActiveTextField::LobbyBotName(idx));
+                                                                            this.field_select_all = false;
+                                                                            this.focus_handle.focus(window, cx);
+                                                                            cx.notify();
+                                                                        }),
+                                                                    )
+                                                                } else {
+                                                                    name_box
+                                                                }
+                                                            })
+                                                            .child({
+                                                                let btn = rule_toggle_btn(team_lbl, true, team_accent, is_host && is_team_mode);
+                                                                if is_host && is_team_mode {
+                                                                    btn.on_mouse_down(
+                                                                        MouseButton::Left,
+                                                                        cx.listener(move |this, _, _, cx| {
+                                                                            this.lobby_cycle_bot_team(idx);
+                                                                            cx.notify();
+                                                                        }),
+                                                                    )
+                                                                } else {
+                                                                    btn
+                                                                }
+                                                            })
+                                                            .child({
+                                                                let btn = rule_toggle_btn(
+                                                                    bot.difficulty.label_tr(),
+                                                                    true,
+                                                                    hex_hsla(0xf59e0b, 1.0),
+                                                                    is_host,
+                                                                );
+                                                                if is_host {
+                                                                    btn.on_mouse_down(
+                                                                        MouseButton::Left,
+                                                                        cx.listener(move |this, _, _, cx| {
+                                                                            this.lobby_cycle_bot_difficulty(idx);
+                                                                            cx.notify();
+                                                                        }),
+                                                                    )
+                                                                } else {
+                                                                    btn
+                                                                }
+                                                            })
+                                                            .child({
+                                                                let btn = rule_toggle_btn(
+                                                                    &format!("{} {} ▾", spec.nation.code(), spec.nation.label_tr()),
+                                                                    true,
+                                                                    nation_accent(spec.nation),
+                                                                    is_host,
+                                                                );
+                                                                if is_host {
+                                                                    btn.on_mouse_down(
+                                                                        MouseButton::Left,
+                                                                        cx.listener(move |this, _, _, cx| {
+                                                                            this.toggle_bot_picker(BotPickerTarget::LobbyNation(idx));
+                                                                            cx.notify();
+                                                                        }),
+                                                                    )
+                                                                } else {
+                                                                    btn
+                                                                }
+                                                            })
+                                                            .child({
+                                                                let btn = rule_toggle_btn(
+                                                                    &veh_lbl,
+                                                                    true,
+                                                                    if spec.atgm.is_some() {
+                                                                        hex_hsla(0xf59e0b, 1.0)
+                                                                    } else {
+                                                                        hex_hsla(0x22d3ee, 1.0)
+                                                                    },
+                                                                    is_host,
+                                                                );
+                                                                if is_host {
+                                                                    btn.on_mouse_down(
+                                                                        MouseButton::Left,
+                                                                        cx.listener(move |this, _, _, cx| {
+                                                                            this.toggle_bot_picker(BotPickerTarget::LobbyVehicle(idx));
+                                                                            cx.notify();
+                                                                        }),
+                                                                    )
+                                                                } else {
+                                                                    btn
+                                                                }
+                                                            }),
+                                                    )
+                                                    .when(is_host, |row| {
+                                                        row.child(
+                                                            div()
+                                                                .px(px(8.0))
+                                                                .py(px(3.5))
+                                                                .rounded(px(5.0))
+                                                                .cursor_pointer()
+                                                                .bg(hex_hsla(0xef4444, 0.18))
+                                                                .border_1()
+                                                                .border_color(hex_hsla(0xef4444, 0.5))
+                                                                .text_size(px(10.5))
+                                                                .font_weight(gpui::FontWeight::BOLD)
+                                                                .text_color(rgb(0xfca5a5))
+                                                                .on_mouse_down(
+                                                                    MouseButton::Left,
+                                                                    cx.listener(move |this, _, _, cx| {
+                                                                        this.lobby_remove_custom_bot(idx);
+                                                                        cx.notify();
+                                                                    }),
+                                                                )
+                                                                .child("Sil"),
+                                                        )
+                                                    }),
+                                            )
+                                            .when(is_host && nation_open, |d| {
+                                                d.child(render_bot_nation_picker(
+                                                    idx,
+                                                    spec.nation,
+                                                    true,
+                                                    cx,
+                                                ))
+                                            })
+                                            .when(is_host && vehicle_open, |d| {
+                                                d.child(render_bot_vehicle_picker(
+                                                    idx,
+                                                    spec.nation,
+                                                    bot.tank_model,
+                                                    true,
+                                                    cx,
+                                                ))
+                                            })
+                                    }))
                                 }),
                         ),
                 )
@@ -611,6 +940,7 @@ fn render_lobby_player_list(lobby: &LobbyState, my_id: &str) -> impl IntoElement
     list
 }
 
+#[allow(dead_code)]
 fn text_field_box(
     label: &str,
     value: &str,
@@ -711,6 +1041,42 @@ fn text_field_box(
         )
 }
 
+#[allow(dead_code)]
+fn mute_toggle_btn(muted: bool, cx: &mut Context<IronAngleApp>) -> gpui::Div {
+    div()
+        .px(px(9.0))
+        .py(px(4.5))
+        .rounded(px(7.0))
+        .cursor_pointer()
+        .bg(if muted {
+            hex_hsla(0xef4444, 0.18)
+        } else {
+            hex_hsla(0x22c55e, 0.16)
+        })
+        .border_1()
+        .border_color(if muted {
+            hex_hsla(0xef4444, 0.55)
+        } else {
+            hex_hsla(0x22c55e, 0.5)
+        })
+        .text_size(px(10.5))
+        .font_weight(gpui::FontWeight::BOLD)
+        .text_color(if muted {
+            rgb(0xfca5a5)
+        } else {
+            rgb(0x86efac)
+        })
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.toggle_mute();
+                cx.notify();
+            }),
+        )
+        .child(if muted { "🔇 Sessiz" } else { "🔊 Ses" })
+}
+
 fn fullscreen_toggle_btn(is_fullscreen: bool, cx: &mut Context<IronAngleApp>) -> gpui::Div {
     div()
         .px(px(10.0))
@@ -777,6 +1143,7 @@ fn copy_action_btn(label: &str, copied: bool) -> gpui::Div {
         .child(label.to_string())
 }
 
+#[allow(dead_code)]
 fn mode_tab(
     label: &str,
     mode: GameMode,
@@ -819,6 +1186,7 @@ fn mode_tab(
         .child(label.to_string())
 }
 
+#[allow(dead_code)]
 fn diff_btn(
     label: &str,
     diff: Difficulty,
@@ -952,6 +1320,7 @@ fn lobby_diff_btn(
     }
 }
 
+#[allow(dead_code)]
 fn action_card(title: &str, subtitle: &str) -> gpui::Div {
     div()
         .flex_1()
@@ -1172,7 +1541,15 @@ fn render_tank_selector(
     let selected_nation = app.selected_nation;
     let active_spec = selected_model.spec();
     let active_tier = active_spec.tier;
-    let nation_tanks = selected_nation.tanks();
+    let class_filter = app.garage_class_filter;
+    let filtered_vehicles: Vec<TankModel> = selected_nation
+        .all_vehicles()
+        .into_iter()
+        .filter(|m| match class_filter {
+            None => true,
+            Some(cls) => m.tank_class() == cls,
+        })
+        .collect();
     let credits = app.profile.credits;
     let dev_mode = app.dev_mode;
     let promo_active = app.active_field == Some(ActiveTextField::PromoCode);
@@ -1183,6 +1560,40 @@ fn render_tank_selector(
         format!("{}|", app.promo_code_input)
     } else {
         app.promo_code_input.clone()
+    };
+
+    let active_telemetry = if let Some(atgm) = active_spec.atgm {
+        let g_lbl = match atgm.guidance {
+            GuidanceKind::WireGuided => "TELLİ",
+            GuidanceKind::LaserGuided => "LAZER",
+        };
+        format!(
+            "{} T{} {} · {} HP · Top D{}/H{} · ATGM({}) D{}/H{} ({:.1}s)",
+            active_spec.nation.code(),
+            active_spec.tier,
+            active_spec.name,
+            active_spec.max_hp,
+            active_spec.penetration as i32,
+            active_spec.damage,
+            g_lbl,
+            atgm.penetration as i32,
+            atgm.damage,
+            atgm.reload_secs,
+        )
+    } else {
+        format!(
+            "{} T{} {} · {} HP · Zırh {}/{}/{} · Deliş {} · Hasar {} · {:.1}s",
+            active_spec.nation.code(),
+            active_spec.tier,
+            active_spec.name,
+            active_spec.max_hp,
+            active_spec.armor_front as i32,
+            active_spec.armor_side as i32,
+            active_spec.armor_rear as i32,
+            active_spec.penetration as i32,
+            active_spec.damage,
+            active_spec.reload_secs,
+        )
     };
 
     div()
@@ -1205,7 +1616,7 @@ fn render_tank_selector(
                         .flex_row()
                         .items_center()
                         .gap(px(8.0))
-                        .child(field_label("TANK HANGARI · 5 ÜLKE · 30 TANK"))
+                        .child(field_label("TANK HANGARI · 5 ÜLKE · 40 ARAÇ"))
                         .child(
                             div()
                                 .px(px(8.0))
@@ -1246,111 +1657,164 @@ fn render_tank_selector(
                         .text_size(px(10.0))
                         .font_weight(gpui::FontWeight::BOLD)
                         .text_color(rgb(0x67e8f9))
-                        .child(format!(
-                            "{} T{} {} · {} HP · Zırh {}/{}/{} · Deliş {} · Hasar {} · {:.1}s",
-                            active_spec.nation.code(),
-                            active_spec.tier,
-                            active_spec.name,
-                            active_spec.max_hp,
-                            active_spec.armor_front as i32,
-                            active_spec.armor_side as i32,
-                            active_spec.armor_rear as i32,
-                            active_spec.penetration as i32,
-                            active_spec.damage,
-                            active_spec.reload_secs,
-                        )),
+                        .child(active_telemetry),
                 ),
         )
-        // Row 1: 5 Nation Tabs
+        // Row 1: 5 Nation Tabs + Compact Class Filter (Tümü / MBT / Hafif & ATGM)
         .child(
             div()
                 .w_full()
                 .flex()
                 .flex_row()
-                .gap(px(6.0))
-                .children(Nation::ALL.into_iter().map(|nation| {
-                    let is_active = nation == selected_nation;
-                    let accent = nation_accent(nation);
+                .items_center()
+                .gap(px(8.0))
+                .child(
                     div()
                         .flex_1()
-                        .px(px(8.0))
-                        .py(px(6.0))
-                        .rounded(px(7.0))
-                        .cursor_pointer()
-                        .bg(if is_active {
-                            accent.opacity(0.18)
-                        } else {
-                            hex_hsla(0x131b27, 0.85)
-                        })
-                        .border_1()
-                        .border_color(if is_active {
-                            accent.opacity(0.75)
-                        } else {
-                            hex_hsla(0x94a3b8, 0.22)
-                        })
+                        .flex()
+                        .flex_row()
+                        .gap(px(6.0))
+                        .children(Nation::ALL.into_iter().map(|nation| {
+                            let is_active = nation == selected_nation;
+                            let accent = nation_accent(nation);
+                            div()
+                                .flex_1()
+                                .px(px(8.0))
+                                .py(px(6.0))
+                                .rounded(px(7.0))
+                                .cursor_pointer()
+                                .bg(if is_active {
+                                    accent.opacity(0.18)
+                                } else {
+                                    hex_hsla(0x131b27, 0.85)
+                                })
+                                .border_1()
+                                .border_color(if is_active {
+                                    accent.opacity(0.75)
+                                } else {
+                                    hex_hsla(0x94a3b8, 0.22)
+                                })
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(6.0))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.selected_nation = nation;
+                                        let candidate = nation.tank_for_tier(active_tier);
+                                        if this.is_tank_unlocked(candidate) {
+                                            this.select_tank(candidate, send_network);
+                                        }
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(4.5))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .bg(accent.opacity(if is_active { 0.35 } else { 0.16 }))
+                                        .text_size(px(9.5))
+                                        .font_weight(gpui::FontWeight::BLACK)
+                                        .text_color(if is_active {
+                                            hex_hsla(0xf8fafc, 1.0)
+                                        } else {
+                                            accent
+                                        })
+                                        .child(nation.code()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(if is_active {
+                                            rgb(0xf8fafc)
+                                        } else {
+                                            rgb(0x94a3b8)
+                                        })
+                                        .child(nation.label_tr()),
+                                )
+                        })),
+                )
+                .child(
+                    div()
                         .flex()
                         .flex_row()
                         .items_center()
-                        .justify_center()
+                        .gap(px(4.0))
+                        .p(px(3.0))
+                        .rounded(px(8.0))
+                        .bg(hex_hsla(0x0b1017, 0.92))
+                        .border_1()
+                        .border_color(hex_hsla(0x94a3b8, 0.20))
+                        .children([
+                            ("Tümü", None, hex_hsla(0x22d3ee, 1.0)),
+                            ("MBT", Some(TankClass::Mbt), hex_hsla(0x38bdf8, 1.0)),
+                            ("Hafif & ATGM", Some(TankClass::LightIfv), hex_hsla(0xf59e0b, 1.0)),
+                        ].into_iter().map(|(label, filter_val, col)| {
+                            let active = class_filter == filter_val;
+                            div()
+                                .px(px(8.0))
+                                .py(px(4.0))
+                                .rounded(px(6.0))
+                                .cursor_pointer()
+                                .bg(if active {
+                                    col.opacity(0.22)
+                                } else {
+                                    hex_hsla(0x131b27, 0.5)
+                                })
+                                .border_1()
+                                .border_color(if active {
+                                    col.opacity(0.75)
+                                } else {
+                                    hex_hsla(0x94a3b8, 0.14)
+                                })
+                                .text_size(px(10.0))
+                                .font_weight(gpui::FontWeight::EXTRA_BOLD)
+                                .text_color(if active {
+                                    col
+                                } else {
+                                    hex_hsla(0x94a3b8, 1.0)
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.garage_class_filter = filter_val;
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(label)
+                        })),
+                ),
+        )
+        // Row 2: Vehicle Cards (1 row for MBT/IFV, 2 balanced rows of 4 for Tümü)
+        .child({
+            let mut grid = div().w_full().flex().flex_col().gap(px(6.0));
+            let chunk_size = if filtered_vehicles.len() > 6 { 4 } else { 6 };
+            for chunk in filtered_vehicles.chunks(chunk_size) {
+                grid = grid.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
                         .gap(px(6.0))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                this.selected_nation = nation;
-                                let candidate = nation.tank_for_tier(active_tier);
-                                if this.is_tank_unlocked(candidate) {
-                                    this.select_tank(candidate, send_network);
-                                }
-                                cx.notify();
-                            }),
-                        )
-                        .child(
-                            div()
-                                .px(px(4.5))
-                                .py(px(1.0))
-                                .rounded(px(4.0))
-                                .bg(accent.opacity(if is_active { 0.35 } else { 0.16 }))
-                                .text_size(px(9.5))
-                                .font_weight(gpui::FontWeight::BLACK)
-                                .text_color(if is_active {
-                                    hex_hsla(0xf8fafc, 1.0)
-                                } else {
-                                    accent
-                                })
-                                .child(nation.code()),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(if is_active {
-                                    rgb(0xf8fafc)
-                                } else {
-                                    rgb(0x94a3b8)
-                                })
-                                .child(nation.label_tr()),
-                        )
-                })),
-        )
-        // Row 2: 6 Tier Cards (T1..T6) with lock & purchase controls
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .flex_row()
-                .gap(px(6.0))
-                .children(nation_tanks.into_iter().map(|model| {
-                    let unlocked = app.is_tank_unlocked(model);
-                    tank_model_card(
-                        model,
-                        selected_model == model,
-                        unlocked,
-                        credits,
-                        send_network,
-                        cx,
-                    )
-                })),
-        )
+                        .children(chunk.iter().copied().map(|model| {
+                            let unlocked = app.is_tank_unlocked(model);
+                            tank_model_card(
+                                model,
+                                selected_model == model,
+                                unlocked,
+                                credits,
+                                send_network,
+                                cx,
+                            )
+                        })),
+                );
+            }
+            grid
+        })
         // Row 3: Compact Özel Kod / Dev Mode bar + status notice
         .child(
             div()
@@ -1476,10 +1940,15 @@ fn tank_model_card(
 ) -> impl IntoElement {
     let spec = model.spec();
     let nation_col = nation_accent(spec.nation);
-    let armor_pct = ((spec.armor_front - 85.0) / 170.0).clamp(0.14, 1.0);
-    let pen_pct = ((spec.penetration - 105.0) / 150.0).clamp(0.14, 1.0);
-    let spd_pct = ((spec.move_speed - 36.0) / 26.0).clamp(0.14, 1.0);
+    let armor_pct = ((spec.armor_front - 20.0) / 230.0).clamp(0.12, 1.0);
+    let pen_pct = if let Some(atgm) = spec.atgm {
+        ((atgm.penetration - 105.0) / 240.0).clamp(0.14, 1.0)
+    } else {
+        ((spec.penetration - 105.0) / 150.0).clamp(0.14, 1.0)
+    };
+    let spd_pct = ((spec.move_speed - 36.0) / 44.0).clamp(0.14, 1.0);
     let can_afford = credits >= spec.unlock_cost;
+    let is_atgm = spec.atgm.is_some();
 
     div()
         .flex_1()
@@ -1547,29 +2016,51 @@ fn tank_model_card(
                         .gap(px(3.0))
                         .child(
                             div()
-                                .px(px(4.0))
-                                .py(px(0.5))
-                                .rounded(px(4.0))
-                                .bg(if active && unlocked {
-                                    hex_hsla(0x22d3ee, 0.24)
-                                } else if !unlocked {
-                                    hex_hsla(0xf59e0b, 0.16)
-                                } else {
-                                    nation_col.opacity(0.18)
-                                })
-                                .text_size(px(8.5))
-                                .font_weight(gpui::FontWeight::BLACK)
-                                .text_color(if active && unlocked {
-                                    hex_hsla(0x67e8f9, 1.0)
-                                } else if !unlocked {
-                                    hex_hsla(0xfbbf24, 1.0)
-                                } else {
-                                    nation_col
-                                })
-                                .child(if unlocked {
-                                    format!("T{}", spec.tier)
-                                } else {
-                                    format!("🔒 T{}", spec.tier)
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .px(px(4.0))
+                                        .py(px(0.5))
+                                        .rounded(px(4.0))
+                                        .bg(if active && unlocked {
+                                            hex_hsla(0x22d3ee, 0.24)
+                                        } else if !unlocked {
+                                            hex_hsla(0xf59e0b, 0.16)
+                                        } else {
+                                            nation_col.opacity(0.18)
+                                        })
+                                        .text_size(px(8.5))
+                                        .font_weight(gpui::FontWeight::BLACK)
+                                        .text_color(if active && unlocked {
+                                            hex_hsla(0x67e8f9, 1.0)
+                                        } else if !unlocked {
+                                            hex_hsla(0xfbbf24, 1.0)
+                                        } else {
+                                            nation_col
+                                        })
+                                        .child(if unlocked {
+                                            format!("T{}", spec.tier)
+                                        } else {
+                                            format!("🔒 T{}", spec.tier)
+                                        }),
+                                )
+                                .when(is_atgm, |this| {
+                                    this.child(
+                                        div()
+                                            .px(px(4.5))
+                                            .py(px(0.5))
+                                            .rounded(px(4.0))
+                                            .bg(hex_hsla(0xf59e0b, 0.24))
+                                            .border_1()
+                                            .border_color(hex_hsla(0xf59e0b, 0.65))
+                                            .text_size(px(8.0))
+                                            .font_weight(gpui::FontWeight::BLACK)
+                                            .text_color(rgb(0xfde68a))
+                                            .child("ATGM"),
+                                    )
                                 }),
                         )
                         .child(
@@ -1598,10 +2089,19 @@ fn tank_model_card(
                         .text_size(px(8.5))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(rgb(0x94a3b8))
-                        .child(format!(
-                            "D{} · H{} · {:.1}s",
-                            spec.penetration as i32, spec.damage, spec.reload_secs
-                        )),
+                        .child(if let Some(atgm) = spec.atgm {
+                            format!(
+                                "Top D{} · ATGM D{}/H{}",
+                                spec.penetration as i32,
+                                atgm.penetration as i32,
+                                atgm.damage
+                            )
+                        } else {
+                            format!(
+                                "D{} · H{} · {:.1}s",
+                                spec.penetration as i32, spec.damage, spec.reload_secs
+                            )
+                        }),
                 )
                 .child(mini_stat_bar("ZIRH", armor_pct, hex_hsla(0x38bdf8, 0.9)))
                 .child(mini_stat_bar("DELİŞ", pen_pct, hex_hsla(0xf59e0b, 0.92)))
@@ -1636,6 +2136,171 @@ fn tank_model_card(
                     )
                 }),
         )
+}
+
+fn render_bot_nation_picker(
+    idx: usize,
+    current_nation: Nation,
+    is_lobby: bool,
+    cx: &mut Context<IronAngleApp>,
+) -> impl IntoElement {
+    div()
+        .w_full()
+        .p(px(6.0))
+        .rounded(px(7.0))
+        .bg(hex_hsla(0x090e16, 0.96))
+        .border_1()
+        .border_color(hex_hsla(0x38bdf8, 0.42))
+        .flex()
+        .flex_row()
+        .gap(px(6.0))
+        .children(Nation::ALL.into_iter().map(|nation| {
+            let selected = nation == current_nation;
+            let accent = nation_accent(nation);
+            div()
+                .flex_1()
+                .px(px(8.0))
+                .py(px(5.0))
+                .rounded(px(6.0))
+                .cursor_pointer()
+                .bg(if selected {
+                    accent.opacity(0.24)
+                } else {
+                    hex_hsla(0x131b27, 0.88)
+                })
+                .border_1()
+                .border_color(if selected {
+                    accent.opacity(0.85)
+                } else {
+                    hex_hsla(0x94a3b8, 0.22)
+                })
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .gap(px(5.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        if is_lobby {
+                            this.lobby_set_bot_nation(idx, nation);
+                        } else {
+                            this.set_bot_nation(idx, nation);
+                        }
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .text_size(px(9.5))
+                        .font_weight(gpui::FontWeight::BLACK)
+                        .text_color(accent)
+                        .child(nation.code()),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(if selected { rgb(0xf8fafc) } else { rgb(0xcbd5e1) })
+                        .child(nation.label_tr()),
+                )
+        }))
+}
+
+fn render_bot_vehicle_picker(
+    idx: usize,
+    nation: Nation,
+    current_model: TankModel,
+    is_lobby: bool,
+    cx: &mut Context<IronAngleApp>,
+) -> impl IntoElement {
+    let vehicles = nation.all_vehicles();
+    let mut panel = div()
+        .w_full()
+        .p(px(6.0))
+        .rounded(px(7.0))
+        .bg(hex_hsla(0x090e16, 0.96))
+        .border_1()
+        .border_color(hex_hsla(0x22d3ee, 0.42))
+        .flex()
+        .flex_col()
+        .gap(px(5.0));
+
+    for chunk in vehicles.chunks(4) {
+        panel = panel.child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .gap(px(5.0))
+                .children(chunk.iter().copied().map(|model| {
+                    let spec = model.spec();
+                    let selected = model == current_model;
+                    let is_atgm = spec.atgm.is_some();
+                    let accent = if is_atgm {
+                        hex_hsla(0xf59e0b, 1.0)
+                    } else {
+                        hex_hsla(0x22d3ee, 1.0)
+                    };
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .px(px(7.0))
+                        .py(px(5.0))
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .bg(if selected {
+                            accent.opacity(0.24)
+                        } else {
+                            hex_hsla(0x131b27, 0.90)
+                        })
+                        .border_1()
+                        .border_color(if selected {
+                            accent.opacity(0.85)
+                        } else {
+                            hex_hsla(0x94a3b8, 0.22)
+                        })
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(4.0))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                if is_lobby {
+                                    this.lobby_set_bot_vehicle(idx, model);
+                                } else {
+                                    this.set_bot_vehicle(idx, model);
+                                }
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .font_weight(gpui::FontWeight::EXTRA_BOLD)
+                                .text_color(if selected { rgb(0xf8fafc) } else { rgb(0xe2e8f0) })
+                                .child(format!("T{} {}", spec.tier, spec.name)),
+                        )
+                        .when(is_atgm, |d| {
+                            d.child(
+                                div()
+                                    .px(px(4.0))
+                                    .py(px(0.5))
+                                    .rounded(px(4.0))
+                                    .bg(hex_hsla(0xf59e0b, 0.25))
+                                    .text_size(px(8.0))
+                                    .font_weight(gpui::FontWeight::BLACK)
+                                    .text_color(rgb(0xfde68a))
+                                    .child("ATGM"),
+                            )
+                        })
+                })),
+        );
+    }
+
+    panel
 }
 
 fn mini_stat_bar(label: &str, ratio: f32, color: Hsla) -> gpui::Div {

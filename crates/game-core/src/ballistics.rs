@@ -180,6 +180,17 @@ pub fn preview_turret_shot(
     obstacles: &[Obstacle],
     max_range: f32,
 ) -> ShotPreview {
+    preview_turret_shot_with_rules(shooter, targets, obstacles, max_range, false)
+}
+
+/// Same as `preview_turret_shot`, also reflecting off walls at any angle when `bouncy_walls` is enabled.
+pub fn preview_turret_shot_with_rules(
+    shooter: &TankSnapshot,
+    targets: &[TankSnapshot],
+    obstacles: &[Obstacle],
+    max_range: f32,
+    bouncy_walls: bool,
+) -> ShotPreview {
     let shooter_spec = shooter.tank_model.spec();
     let dir_x = shooter.turret_angle.cos();
     let dir_y = shooter.turret_angle.sin();
@@ -298,7 +309,8 @@ pub fn preview_turret_shot(
 
     if let Some(h) = obs_hit {
         let impact_angle_deg = compute_impact_angle_deg(dir_x, dir_y, h.nx, h.ny);
-        let wall_bounces = shooter.loaded_special_shell == SpecialShellKind::Ricochet5
+        let wall_bounces = bouncy_walls
+            || shooter.loaded_special_shell == SpecialShellKind::Ricochet5
             || impact_angle_deg >= SHELL_SPEC.wall_ricochet_deg;
         let bounce_dir = reflect_vector(dir_x, dir_y, h.nx, h.ny);
         return ShotPreview::Obstacle {

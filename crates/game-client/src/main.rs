@@ -9,17 +9,18 @@ mod profile;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use game_core::ballistics::{preview_turret_shot, ShotPreview};
+use game_core::ballistics::{preview_turret_shot_with_rules, ShotPreview};
 use game_core::config::ArenaConfig;
 use game_core::math::{angle_diff, lerp, normalize_angle};
 use game_core::protocol::{
     ClientMessage, CombatEvent, CustomBotSpec, Difficulty, GameMode, LobbyState, MapId,
     MatchPhase, Nation, PlayerInput, RoomConfig, RoomListing, RoundSummary, ServerMessage,
-    TankModel, Team, Winner, WorldSnapshot,
+    TankClass, TankModel, Team, Winner, WorldSnapshot,
 };
 use gpui::prelude::*;
 use gpui::{
@@ -29,13 +30,14 @@ use gpui::{
     WindowOptions,
 };
 
-use crate::audio::{SoundEngine, SoundId};
+use crate::audio::{EngineAudioTelemetry, SoundEngine, SoundId};
 use crate::canvas_25d::{render_arena_canvas, ArenaRenderData, CameraState, VfxState};
 use crate::hud_ui::render_hud_overlay;
 use crate::lobby_ui::{render_lobby_waiting_room, render_main_menu};
 use crate::net_client::{NetClient, NetEvent, TransportProtocol};
 use crate::profile::{
-    PlayerProfile, CREDIT_REWARD_KILL, CREDIT_REWARD_RICOCHET, CREDIT_REWARD_VICTORY,
+    KeyAction, KeyBindings, PlayerProfile, CREDIT_REWARD_KILL, CREDIT_REWARD_RICOCHET,
+    CREDIT_REWARD_VICTORY,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -51,6 +53,7 @@ pub enum MenuTab {
     Garage,
     Bots,
     Servers,
+    Settings,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -61,6 +64,19 @@ pub enum ActiveTextField {
     JoinCode,
     PromoCode,
     DropInterval,
+    WallBounces,
+    LobbyDropInterval,
+    LobbyWallBounces,
+    BotName(usize),
+    LobbyBotName(usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BotPickerTarget {
+    MenuNation(usize),
+    MenuVehicle(usize),
+    LobbyNation(usize),
+    LobbyVehicle(usize),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -78,6 +94,7 @@ struct InputState {
     mouse_fire_held: bool,
     space_fire_held: bool,
     fire_latched: bool,
+    fire_atgm_latched: bool,
     use_item_latched: bool,
     mouse_screen: Option<Point<Pixels>>,
     input_seq: u32,
@@ -96,7 +113,8 @@ impl InputState {
             || self.right
             || self.mouse_fire_held
             || self.space_fire_held
-            || self.fire_latched;
+            || self.fire_latched
+            || self.fire_atgm_latched;
         self.up = false;
         self.down = false;
         self.left = false;
@@ -104,15 +122,20 @@ impl InputState {
         self.mouse_fire_held = false;
         self.space_fire_held = false;
         self.fire_latched = false;
+        self.fire_atgm_latched = false;
         self.use_item_latched = false;
         had_input
     }
 
     fn clear_fire(&mut self) -> bool {
-        let was_firing = self.mouse_fire_held || self.space_fire_held || self.fire_latched;
+        let was_firing = self.mouse_fire_held
+            || self.space_fire_held
+            || self.fire_latched
+            || self.fire_atgm_latched;
         self.mouse_fire_held = false;
         self.space_fire_held = false;
         self.fire_latched = false;
+        self.fire_atgm_latched = false;
         was_firing
     }
 }
@@ -203,11 +226,15 @@ impl VisualInterpolator {
             tank.turret_angle = entry.turret_angle;
         }
 
-        // Smooth velocity extrapolation for fast AP shells (capped at 40ms)
+        // Smooth velocity extrapolation for fast AP shells & ATGM missiles (capped at 40ms)
         let shell_dt = extrap_dt.min(0.04);
         for shell in &mut vis.shells {
             shell.x += shell.vx * shell_dt;
             shell.y += shell.vy * shell_dt;
+        }
+        for atgm in &mut vis.atgms {
+            atgm.x += atgm.angle.cos() * 340.0 * shell_dt;
+            atgm.y += atgm.angle.sin() * 340.0 * shell_dt;
         }
 
         vis
@@ -230,12 +257,18 @@ pub struct IronAngleApp {
     pub selected_map: MapId,
     pub selected_nation: Nation,
     pub selected_tank_model: TankModel,
+    pub garage_class_filter: Option<TankClass>,
     pub selected_difficulty: Difficulty,
     pub bot_fill: bool,
     pub friendly_fire: bool,
     pub drops_enabled: bool,
     pub drop_interval_input: String,
+    pub bouncy_walls: bool,
+    pub wall_bounce_input: String,
+    pub lobby_drop_interval_input: String,
+    pub lobby_wall_bounce_input: String,
     pub custom_bots: Vec<CustomBotSpec>,
+    pub active_bot_picker: Option<BotPickerTarget>,
     pub profile: PlayerProfile,
     pub dev_mode: bool,
     pub promo_code_input: String,
@@ -243,6 +276,7 @@ pub struct IronAngleApp {
     pub match_credits_earned: u32,
     pub active_field: Option<ActiveTextField>,
     pub field_select_all: bool,
+    pub rebinding_action: Option<KeyAction>,
     pub copied_feedback: Option<(CopiedTarget, Instant)>,
 
     // Network & Lobby state
@@ -265,6 +299,7 @@ pub struct IronAngleApp {
     pub fps_display: u32,
 
     // Rendering, Audio & Input state
+    pub lobby_bg_path: Option<PathBuf>,
     sound: SoundEngine,
     camera: Rc<RefCell<CameraState>>,
     vfx: Rc<RefCell<VfxState>>,
@@ -299,6 +334,7 @@ impl IronAngleApp {
         let initial_tank = profile.selected_tank_id;
         let initial_nation = initial_tank.nation();
         let initial_server_addr = profile.last_server_addr.clone();
+        let lobby_bg_path = resolve_lobby_bg_path();
 
         Self {
             focus_handle,
@@ -314,12 +350,18 @@ impl IronAngleApp {
             selected_map: MapId::SteelArena,
             selected_nation: initial_nation,
             selected_tank_model: initial_tank,
+            garage_class_filter: None,
             selected_difficulty: Difficulty::Medium,
             bot_fill: true,
             friendly_fire: false,
             drops_enabled: true,
             drop_interval_input: "25".to_string(),
+            bouncy_walls: false,
+            wall_bounce_input: "3".to_string(),
+            lobby_drop_interval_input: "25".to_string(),
+            lobby_wall_bounce_input: "3".to_string(),
             custom_bots: Vec::new(),
+            active_bot_picker: None,
             profile,
             dev_mode: false,
             promo_code_input: String::new(),
@@ -327,6 +369,7 @@ impl IronAngleApp {
             match_credits_earned: 0,
             active_field: None,
             field_select_all: false,
+            rebinding_action: None,
             copied_feedback: None,
             local_player_id: None,
             lobby: None,
@@ -343,6 +386,7 @@ impl IronAngleApp {
             spectate_target_id: None,
             show_overlay: true,
             fps_display: 60,
+            lobby_bg_path,
             sound: SoundEngine::new(),
             camera: Rc::new(RefCell::new(CameraState::default())),
             vfx: Rc::new(RefCell::new(VfxState::default())),
@@ -372,6 +416,50 @@ impl IronAngleApp {
             .parse::<u16>()
             .unwrap_or(25)
             .clamp(5, 300)
+    }
+
+    pub fn toggle_mute(&mut self) {
+        self.profile.settings.muted = !self.profile.settings.muted;
+        self.profile.save();
+    }
+
+    pub fn set_master_volume(&mut self, val: f32) {
+        self.profile.settings.master_volume = val.clamp(0.0, 1.0);
+        if val > 0.0 {
+            self.profile.settings.muted = false;
+        }
+        self.profile.save();
+    }
+
+    pub fn set_fire_volume(&mut self, val: f32) {
+        self.profile.settings.fire_volume = val.clamp(0.0, 1.0);
+        self.profile.save();
+    }
+
+    pub fn set_impact_volume(&mut self, val: f32) {
+        self.profile.settings.impact_volume = val.clamp(0.0, 1.0);
+        self.profile.save();
+    }
+
+    pub fn play_test_sound(&mut self) {
+        let g = self.profile.settings.fire_gain(0.85);
+        if g > 0.01 {
+            self.sound.play_fire_for_tank(self.selected_tank_model, g);
+        }
+    }
+
+    pub fn reset_keybindings(&mut self) {
+        self.profile.settings.keys = KeyBindings::default();
+        self.rebinding_action = None;
+        self.profile.save();
+    }
+
+    pub fn effective_wall_bounce_limit(&self) -> u8 {
+        self.wall_bounce_input
+            .trim()
+            .parse::<u8>()
+            .unwrap_or(3)
+            .clamp(1, 20)
     }
 
     pub fn add_custom_bot(&mut self) {
@@ -405,7 +493,73 @@ impl IronAngleApp {
     pub fn remove_custom_bot(&mut self, idx: usize) {
         if idx < self.custom_bots.len() {
             self.custom_bots.remove(idx);
+            if matches!(self.active_field, Some(ActiveTextField::BotName(_))) {
+                self.active_field = None;
+                self.field_select_all = false;
+            }
+            if matches!(
+                self.active_bot_picker,
+                Some(BotPickerTarget::MenuNation(_) | BotPickerTarget::MenuVehicle(_))
+            ) {
+                self.active_bot_picker = None;
+            }
         }
+    }
+
+    pub fn set_bot_nation(&mut self, idx: usize, nation: Nation) {
+        if let Some(bot) = self.custom_bots.get_mut(idx) {
+            let tier = bot.tank_model.tier();
+            let was_ifv = bot.tank_model.tank_class() == TankClass::LightIfv;
+            bot.tank_model = if was_ifv {
+                let ifvs = nation.light_ifvs();
+                if tier >= 5 { ifvs[1] } else { ifvs[0] }
+            } else {
+                nation.tank_for_tier(tier)
+            };
+        }
+        self.active_bot_picker = None;
+    }
+
+    pub fn set_bot_vehicle(&mut self, idx: usize, model: TankModel) {
+        if let Some(bot) = self.custom_bots.get_mut(idx) {
+            bot.tank_model = model;
+        }
+        self.active_bot_picker = None;
+    }
+
+    pub fn toggle_bot_picker(&mut self, target: BotPickerTarget) {
+        if self.active_bot_picker == Some(target) {
+            self.active_bot_picker = None;
+        } else {
+            self.active_bot_picker = Some(target);
+        }
+    }
+
+    pub fn lobby_set_bot_nation(&mut self, idx: usize, nation: Nation) {
+        if let Some(lobby) = self.lobby.as_mut() {
+            if let Some(bot) = lobby.config.custom_bots.get_mut(idx) {
+                let tier = bot.tank_model.tier();
+                let was_ifv = bot.tank_model.tank_class() == TankClass::LightIfv;
+                bot.tank_model = if was_ifv {
+                    let ifvs = nation.light_ifvs();
+                    if tier >= 5 { ifvs[1] } else { ifvs[0] }
+                } else {
+                    nation.tank_for_tier(tier)
+                };
+                self.sync_lobby_config_to_server();
+            }
+        }
+        self.active_bot_picker = None;
+    }
+
+    pub fn lobby_set_bot_vehicle(&mut self, idx: usize, model: TankModel) {
+        if let Some(lobby) = self.lobby.as_mut() {
+            if let Some(bot) = lobby.config.custom_bots.get_mut(idx) {
+                bot.tank_model = model;
+                self.sync_lobby_config_to_server();
+            }
+        }
+        self.active_bot_picker = None;
     }
 
     pub fn cycle_bot_team(&mut self, idx: usize) {
@@ -441,9 +595,209 @@ impl IronAngleApp {
 
     pub fn cycle_bot_tier(&mut self, idx: usize) {
         if let Some(bot) = self.custom_bots.get_mut(idx) {
-            let nation = bot.tank_model.nation();
-            let next_tier = (bot.tank_model.tier() % 6) + 1;
-            bot.tank_model = nation.tank_for_tier(next_tier);
+            let vehicles = bot.tank_model.nation().all_vehicles();
+            let cur = vehicles
+                .iter()
+                .position(|&m| m == bot.tank_model)
+                .unwrap_or(0);
+            bot.tank_model = vehicles[(cur + 1) % vehicles.len()];
+        }
+    }
+
+    fn sync_lobby_config_to_server(&self) {
+        if let Some(lobby) = &self.lobby {
+            if self.net.is_connected() {
+                self.net.send(ClientMessage::UpdateConfig {
+                    config: lobby.config.clone(),
+                });
+            }
+        }
+    }
+
+    fn sync_lobby_numeric_inputs_from(&mut self, lobby: &LobbyState) {
+        if self.active_field != Some(ActiveTextField::LobbyDropInterval) {
+            self.lobby_drop_interval_input = lobby.config.drop_interval_secs.to_string();
+        }
+        if self.active_field != Some(ActiveTextField::LobbyWallBounces) {
+            self.lobby_wall_bounce_input = lobby.config.wall_bounce_limit.to_string();
+        }
+    }
+
+    pub fn focus_lobby_numeric_field(&mut self, field: ActiveTextField) {
+        if let Some(prev) = self.active_field {
+            if prev != field {
+                self.apply_lobby_field_update(prev, true);
+            }
+        }
+        self.active_field = Some(field);
+        self.field_select_all = false;
+    }
+
+    fn apply_lobby_field_update(&mut self, field: ActiveTextField, normalize_text: bool) {
+        match field {
+            ActiveTextField::LobbyBotName(_) => {
+                self.sync_lobby_config_to_server();
+            }
+            ActiveTextField::LobbyDropInterval => {
+                let parsed = self.lobby_drop_interval_input.trim().parse::<u16>().ok();
+                let value = match parsed {
+                    Some(v) => Some(v.clamp(5, 300)),
+                    None if normalize_text => Some(
+                        self.lobby
+                            .as_ref()
+                            .map(|l| l.config.drop_interval_secs.clamp(5, 300))
+                            .unwrap_or(25),
+                    ),
+                    None => None,
+                };
+                if let Some(v) = value {
+                    if normalize_text {
+                        self.lobby_drop_interval_input = v.to_string();
+                    }
+                    let mut should_sync = false;
+                    if let Some(lobby) = self.lobby.as_mut() {
+                        if lobby.config.drop_interval_secs != v || normalize_text {
+                            lobby.config.drop_interval_secs = v;
+                            should_sync = true;
+                        }
+                    }
+                    if should_sync {
+                        self.sync_lobby_config_to_server();
+                    }
+                }
+            }
+            ActiveTextField::LobbyWallBounces => {
+                let parsed = self.lobby_wall_bounce_input.trim().parse::<u8>().ok();
+                let value = match parsed {
+                    Some(v) => Some(v.clamp(1, 20)),
+                    None if normalize_text => Some(
+                        self.lobby
+                            .as_ref()
+                            .map(|l| l.config.wall_bounce_limit.clamp(1, 20))
+                            .unwrap_or(3),
+                    ),
+                    None => None,
+                };
+                if let Some(v) = value {
+                    if normalize_text {
+                        self.lobby_wall_bounce_input = v.to_string();
+                    }
+                    let mut should_sync = false;
+                    if let Some(lobby) = self.lobby.as_mut() {
+                        if lobby.config.wall_bounce_limit != v || normalize_text {
+                            lobby.config.wall_bounce_limit = v;
+                            should_sync = true;
+                        }
+                    }
+                    if should_sync {
+                        self.sync_lobby_config_to_server();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn lobby_add_custom_bot(&mut self) {
+        let Some(lobby) = self.lobby.as_mut() else {
+            return;
+        };
+        if lobby.config.custom_bots.len() >= 5 {
+            return;
+        }
+        let idx = lobby.config.custom_bots.len();
+        let tier = self.selected_tank_model.tier();
+        let tank_model = TankModel::for_bot_matching(tier, Some(self.selected_nation), idx);
+        let team = match lobby.config.mode {
+            GameMode::FreeForAll => Team::Free((idx + 1) as u8),
+            GameMode::OneVsOne => Team::Red,
+            GameMode::TwoVsTwo => {
+                if idx == 1 {
+                    Team::Blue
+                } else {
+                    Team::Red
+                }
+            }
+        };
+        lobby.config.custom_bots.push(CustomBotSpec {
+            name: format!("Bot {}", idx + 1),
+            team,
+            tank_model,
+            difficulty: lobby.config.difficulty,
+        });
+        self.sync_lobby_config_to_server();
+    }
+
+    pub fn lobby_remove_custom_bot(&mut self, idx: usize) {
+        if let Some(lobby) = self.lobby.as_mut() {
+            if idx < lobby.config.custom_bots.len() {
+                lobby.config.custom_bots.remove(idx);
+                if matches!(self.active_field, Some(ActiveTextField::LobbyBotName(_))) {
+                    self.active_field = None;
+                    self.field_select_all = false;
+                }
+                if matches!(
+                    self.active_bot_picker,
+                    Some(BotPickerTarget::LobbyNation(_) | BotPickerTarget::LobbyVehicle(_))
+                ) {
+                    self.active_bot_picker = None;
+                }
+                self.sync_lobby_config_to_server();
+            }
+        }
+    }
+
+    pub fn lobby_cycle_bot_team(&mut self, idx: usize) {
+        if let Some(lobby) = self.lobby.as_mut() {
+            if let Some(bot) = lobby.config.custom_bots.get_mut(idx) {
+                bot.team = match bot.team {
+                    Team::Blue => Team::Red,
+                    _ => Team::Blue,
+                };
+                self.sync_lobby_config_to_server();
+            }
+        }
+    }
+
+    pub fn lobby_cycle_bot_difficulty(&mut self, idx: usize) {
+        if let Some(lobby) = self.lobby.as_mut() {
+            if let Some(bot) = lobby.config.custom_bots.get_mut(idx) {
+                bot.difficulty = match bot.difficulty {
+                    Difficulty::Easy => Difficulty::Medium,
+                    Difficulty::Medium => Difficulty::Hard,
+                    Difficulty::Hard => Difficulty::Easy,
+                };
+                self.sync_lobby_config_to_server();
+            }
+        }
+    }
+
+    pub fn lobby_cycle_bot_nation(&mut self, idx: usize) {
+        if let Some(lobby) = self.lobby.as_mut() {
+            if let Some(bot) = lobby.config.custom_bots.get_mut(idx) {
+                let tier = bot.tank_model.tier();
+                let cur_idx = Nation::ALL
+                    .iter()
+                    .position(|&n| n == bot.tank_model.nation())
+                    .unwrap_or(0);
+                let next_nation = Nation::ALL[(cur_idx + 1) % Nation::ALL.len()];
+                bot.tank_model = next_nation.tank_for_tier(tier);
+                self.sync_lobby_config_to_server();
+            }
+        }
+    }
+
+    pub fn lobby_cycle_bot_vehicle(&mut self, idx: usize) {
+        if let Some(lobby) = self.lobby.as_mut() {
+            if let Some(bot) = lobby.config.custom_bots.get_mut(idx) {
+                let vehicles = bot.tank_model.nation().all_vehicles();
+                let cur = vehicles
+                    .iter()
+                    .position(|&m| m == bot.tank_model)
+                    .unwrap_or(0);
+                bot.tank_model = vehicles[(cur + 1) % vehicles.len()];
+                self.sync_lobby_config_to_server();
+            }
         }
     }
 
@@ -455,6 +809,8 @@ impl IronAngleApp {
         cfg.friendly_fire = self.friendly_fire;
         cfg.drops_enabled = self.drops_enabled;
         cfg.drop_interval_secs = self.effective_drop_interval_secs();
+        cfg.bouncy_walls = self.bouncy_walls;
+        cfg.wall_bounce_limit = self.effective_wall_bounce_limit();
         cfg.custom_bots = self.custom_bots.clone();
         cfg
     }
@@ -736,14 +1092,19 @@ impl IronAngleApp {
     pub fn paste_into_field(&mut self, field: ActiveTextField, raw: &str, replace_all: bool) {
         let trimmed = raw.trim();
         let max_len = match field {
-            ActiveTextField::PlayerName => 18,
+            ActiveTextField::PlayerName
+            | ActiveTextField::BotName(_)
+            | ActiveTextField::LobbyBotName(_) => 18,
             ActiveTextField::HostPort => 5,
             ActiveTextField::JoinAddr => 64,
             ActiveTextField::JoinCode => 8,
             ActiveTextField::PromoCode => 24,
-            ActiveTextField::DropInterval => 3,
+            ActiveTextField::DropInterval | ActiveTextField::LobbyDropInterval => 3,
+            ActiveTextField::WallBounces | ActiveTextField::LobbyWallBounces => 2,
         };
-        let target = self.field_mut(field);
+        let Some(target) = self.field_mut(field) else {
+            return;
+        };
         if replace_all {
             target.clear();
         }
@@ -752,7 +1113,11 @@ impl IronAngleApp {
                 continue;
             }
             match field {
-                ActiveTextField::HostPort | ActiveTextField::DropInterval => {
+                ActiveTextField::HostPort
+                | ActiveTextField::DropInterval
+                | ActiveTextField::WallBounces
+                | ActiveTextField::LobbyDropInterval
+                | ActiveTextField::LobbyWallBounces => {
                     if c.is_ascii_digit() {
                         target.push(c);
                     }
@@ -767,11 +1132,15 @@ impl IronAngleApp {
                         target.push(c);
                     }
                 }
-                ActiveTextField::PlayerName | ActiveTextField::PromoCode => {
+                ActiveTextField::PlayerName
+                | ActiveTextField::PromoCode
+                | ActiveTextField::BotName(_)
+                | ActiveTextField::LobbyBotName(_) => {
                     target.push(c);
                 }
             }
         }
+        self.apply_lobby_field_update(field, false);
     }
 
     fn is_local_player_dead_in_match(&self) -> bool {
@@ -967,6 +1336,7 @@ impl IronAngleApp {
                 player_id, lobby, ..
             } => {
                 self.local_player_id = Some(player_id);
+                self.sync_lobby_numeric_inputs_from(&lobby);
                 self.lobby = Some(lobby);
                 self.status_message = None;
                 self.status_is_error = false;
@@ -979,6 +1349,7 @@ impl IronAngleApp {
             }
             ServerMessage::LobbyUpdate { lobby } => {
                 let in_match = lobby.in_match;
+                self.sync_lobby_numeric_inputs_from(&lobby);
                 self.lobby = Some(lobby);
                 if !in_match && self.screen == AppScreen::InMatch {
                     self.screen = AppScreen::Lobby;
@@ -1032,43 +1403,74 @@ impl IronAngleApp {
                                 .and_then(|s| s.tanks.iter().find(|t| t.id == *tank_id))
                                 .map(|t| t.tank_model)
                                 .unwrap_or(TankModel::TrAltay);
-                            self.sound.play_fire(model, if is_me { 0.92 } else { 0.62 });
+                            let g = self
+                                .profile
+                                .settings
+                                .fire_gain(if is_me { 1.18 } else { 0.85 });
+                            if g > 0.01 {
+                                self.sound.play_fire_for_tank(model, g);
+                            }
                         }
                         CombatEvent::Ricochet { target_id, shooter_id, .. } => {
                             let involved = Some(target_id.as_str()) == my_id
                                 || Some(shooter_id.as_str()) == my_id;
-                            self.sound.play_ricochet(if involved { 0.95 } else { 0.62 });
+                            let g = self
+                                .profile
+                                .settings
+                                .impact_gain(if involved { 0.95 } else { 0.62 });
+                            if g > 0.01 {
+                                self.sound.play_ricochet(g);
+                            }
                             if Some(target_id.as_str()) == my_id {
                                 earned = earned.saturating_add(CREDIT_REWARD_RICOCHET);
                             }
                         }
                         CombatEvent::WallRicochet { .. } => {
-                            self.sound.play_ricochet(0.68);
+                            let g = self.profile.settings.impact_gain(0.68);
+                            if g > 0.01 {
+                                self.sound.play_wall_ricochet(g);
+                            }
                         }
                         CombatEvent::Penetration { target_id, shooter_id, .. } => {
                             let involved = Some(target_id.as_str()) == my_id
                                 || Some(shooter_id.as_str()) == my_id;
-                            self.sound
-                                .play(SoundId::Penetration, if involved { 0.95 } else { 0.62 });
+                            let g = self
+                                .profile
+                                .settings
+                                .impact_gain(if involved { 0.95 } else { 0.62 });
+                            if g > 0.01 {
+                                self.sound.play(SoundId::Penetration, g);
+                            }
                         }
                         CombatEvent::NonPen { target_id, shooter_id, .. } => {
                             let involved = Some(target_id.as_str()) == my_id
                                 || Some(shooter_id.as_str()) == my_id;
-                            self.sound
-                                .play(SoundId::NonPen, if involved { 0.85 } else { 0.55 });
+                            let g = self
+                                .profile
+                                .settings
+                                .impact_gain(if involved { 0.85 } else { 0.55 });
+                            if g > 0.01 {
+                                self.sound.play(SoundId::NonPen, g);
+                            }
                             if Some(target_id.as_str()) == my_id {
                                 earned = earned.saturating_add(CREDIT_REWARD_RICOCHET);
                             }
                         }
                         CombatEvent::WallHit { .. } => {
-                            self.sound.play(SoundId::WallHit, 0.45);
+                            let g = self.profile.settings.impact_gain(0.45);
+                            if g > 0.01 {
+                                self.sound.play(SoundId::WallHit, g);
+                            }
                         }
                         CombatEvent::Destroyed {
                             killer_id,
                             tank_id,
                             ..
                         } => {
-                            self.sound.play(SoundId::Explosion, 0.98);
+                            let g = self.profile.settings.impact_gain(0.98);
+                            if g > 0.01 {
+                                self.sound.play(SoundId::Explosion, g);
+                            }
                             if let Some(kid) = killer_id {
                                 if Some(kid.as_str()) == my_id && Some(tank_id.as_str()) != my_id {
                                     earned = earned.saturating_add(CREDIT_REWARD_KILL);
@@ -1077,20 +1479,47 @@ impl IronAngleApp {
                         }
                         CombatEvent::DropPickedUp { tank_id, .. } => {
                             let is_me = Some(tank_id.as_str()) == my_id;
-                            self.sound
-                                .play(SoundId::DropPickup, if is_me { 0.9 } else { 0.4 });
+                            let g = self
+                                .profile
+                                .settings
+                                .impact_gain(if is_me { 0.9 } else { 0.4 });
+                            if g > 0.01 {
+                                self.sound.play(SoundId::DropPickup, g);
+                            }
                         }
                         CombatEvent::MinePlanted { tank_id, .. } => {
                             if Some(tank_id.as_str()) == my_id {
-                                self.sound.play(SoundId::MinePlant, 0.85);
+                                let g = self.profile.settings.impact_gain(0.85);
+                                if g > 0.01 {
+                                    self.sound.play(SoundId::MinePlant, g);
+                                }
                             }
                         }
                         CombatEvent::MineDetonated { .. } => {
-                            self.sound.play(SoundId::Explosion, 1.0);
+                            let g = self.profile.settings.impact_gain(1.0);
+                            if g > 0.01 {
+                                self.sound.play(SoundId::Explosion, g);
+                            }
                         }
                         CombatEvent::NitroActivated { tank_id, .. } => {
                             let is_me = Some(tank_id.as_str()) == my_id;
-                            self.sound.play(SoundId::Nitro, if is_me { 0.9 } else { 0.5 });
+                            let g = self
+                                .profile
+                                .settings
+                                .impact_gain(if is_me { 0.9 } else { 0.5 });
+                            if g > 0.01 {
+                                self.sound.play(SoundId::Nitro, g);
+                            }
+                        }
+                        CombatEvent::AtgmFired { tank_id, .. } => {
+                            let is_me = Some(tank_id.as_str()) == my_id;
+                            let g = self
+                                .profile
+                                .settings
+                                .fire_gain(if is_me { 0.95 } else { 0.65 });
+                            if g > 0.01 {
+                                self.sound.play(SoundId::Nitro, g);
+                            }
                         }
                         _ => {}
                     }
@@ -1147,6 +1576,7 @@ impl IronAngleApp {
         let now = Instant::now();
         if !force_now
             && !self.input.fire_latched
+            && !self.input.fire_atgm_latched
             && now.duration_since(self.last_input_send) < Duration::from_millis(16)
         {
             return;
@@ -1171,8 +1601,10 @@ impl IronAngleApp {
         });
 
         let fire = self.input.is_fire_held() || self.input.fire_latched;
+        let fire_atgm = self.input.fire_atgm_latched;
         let use_item = self.input.use_item_latched;
         self.input.fire_latched = false;
+        self.input.fire_atgm_latched = false;
         self.input.use_item_latched = false;
         self.input.input_seq = self.input.input_seq.wrapping_add(1);
 
@@ -1184,6 +1616,7 @@ impl IronAngleApp {
                 aim_x,
                 aim_y,
                 fire,
+                fire_atgm,
                 use_item,
             },
         });
@@ -1213,11 +1646,12 @@ impl IronAngleApp {
         let arena = self.arena.as_ref()?;
         let my_id = self.local_player_id.as_deref()?;
         let me = snapshot.tanks.iter().find(|t| t.id == my_id && t.alive)?;
-        Some(preview_turret_shot(
+        Some(preview_turret_shot_with_rules(
             me,
             &snapshot.tanks,
             &arena.obstacles,
             1350.0,
+            snapshot.bouncy_walls,
         ))
     }
 
@@ -1236,15 +1670,19 @@ impl IronAngleApp {
                     return true;
                 }
                 "c" => {
-                    let val = self.field_mut(field).clone();
-                    cx.write_to_clipboard(ClipboardItem::new_string(val));
+                    if let Some(val) = self.field_mut(field).map(|s| s.clone()) {
+                        cx.write_to_clipboard(ClipboardItem::new_string(val));
+                    }
                     return true;
                 }
                 "x" => {
-                    let val = self.field_mut(field).clone();
-                    cx.write_to_clipboard(ClipboardItem::new_string(val));
-                    self.field_mut(field).clear();
+                    if let Some(s) = self.field_mut(field) {
+                        let val = s.clone();
+                        s.clear();
+                        cx.write_to_clipboard(ClipboardItem::new_string(val));
+                    }
                     self.field_select_all = false;
+                    self.apply_lobby_field_update(field, false);
                     return true;
                 }
                 "v" => {
@@ -1261,6 +1699,7 @@ impl IronAngleApp {
 
         match key_lower.as_str() {
             "escape" => {
+                self.apply_lobby_field_update(field, true);
                 self.active_field = None;
                 self.field_select_all = false;
                 return true;
@@ -1269,6 +1708,7 @@ impl IronAngleApp {
                 if field == ActiveTextField::PromoCode {
                     self.submit_promo_code();
                 } else {
+                    self.apply_lobby_field_update(field, true);
                     self.active_field = None;
                     self.field_select_all = false;
                 }
@@ -1276,23 +1716,45 @@ impl IronAngleApp {
             }
             "tab" => {
                 self.field_select_all = false;
-                self.active_field = Some(match field {
-                    ActiveTextField::PlayerName => ActiveTextField::HostPort,
-                    ActiveTextField::HostPort => ActiveTextField::JoinAddr,
-                    ActiveTextField::JoinAddr => ActiveTextField::JoinCode,
-                    ActiveTextField::JoinCode => ActiveTextField::PromoCode,
-                    ActiveTextField::PromoCode => ActiveTextField::DropInterval,
-                    ActiveTextField::DropInterval => ActiveTextField::PlayerName,
-                });
+                self.apply_lobby_field_update(field, true);
+                self.active_field = match field {
+                    ActiveTextField::PlayerName => Some(ActiveTextField::HostPort),
+                    ActiveTextField::HostPort => Some(ActiveTextField::JoinAddr),
+                    ActiveTextField::JoinAddr => Some(ActiveTextField::JoinCode),
+                    ActiveTextField::JoinCode => Some(ActiveTextField::PromoCode),
+                    ActiveTextField::PromoCode => Some(ActiveTextField::DropInterval),
+                    ActiveTextField::DropInterval => Some(ActiveTextField::WallBounces),
+                    ActiveTextField::LobbyDropInterval => {
+                        if self.lobby.as_ref().map(|l| l.config.bouncy_walls).unwrap_or(false) {
+                            Some(ActiveTextField::LobbyWallBounces)
+                        } else {
+                            None
+                        }
+                    }
+                    ActiveTextField::LobbyWallBounces => {
+                        if self.lobby.as_ref().map(|l| l.config.drops_enabled).unwrap_or(false) {
+                            Some(ActiveTextField::LobbyDropInterval)
+                        } else {
+                            None
+                        }
+                    }
+                    ActiveTextField::WallBounces
+                    | ActiveTextField::BotName(_)
+                    | ActiveTextField::LobbyBotName(_) => Some(ActiveTextField::PlayerName),
+                };
                 return true;
             }
             "backspace" => {
-                if self.field_select_all {
-                    self.field_mut(field).clear();
-                    self.field_select_all = false;
-                } else {
-                    self.field_mut(field).pop();
+                let sel_all = self.field_select_all;
+                self.field_select_all = false;
+                if let Some(target) = self.field_mut(field) {
+                    if sel_all {
+                        target.clear();
+                    } else {
+                        target.pop();
+                    }
                 }
+                self.apply_lobby_field_update(field, false);
                 return true;
             }
             _ => {}
@@ -1301,25 +1763,34 @@ impl IronAngleApp {
         if let Some(ch_str) = &event.keystroke.key_char {
             let replace = self.field_select_all;
             self.field_select_all = false;
-            if replace {
-                self.field_mut(field).clear();
-            }
             let max_len = match field {
-                ActiveTextField::PlayerName => 18,
+                ActiveTextField::PlayerName
+                | ActiveTextField::BotName(_)
+                | ActiveTextField::LobbyBotName(_) => 18,
                 ActiveTextField::HostPort => 5,
                 ActiveTextField::JoinAddr => 64,
                 ActiveTextField::JoinCode => 8,
                 ActiveTextField::PromoCode => 24,
-                ActiveTextField::DropInterval => 3,
+                ActiveTextField::DropInterval | ActiveTextField::LobbyDropInterval => 3,
+                ActiveTextField::WallBounces | ActiveTextField::LobbyWallBounces => 2,
             };
 
-            let target = self.field_mut(field);
+            let Some(target) = self.field_mut(field) else {
+                return false;
+            };
+            if replace {
+                target.clear();
+            }
             for c in ch_str.chars() {
                 if c.is_control() || target.chars().count() >= max_len {
                     continue;
                 }
                 match field {
-                    ActiveTextField::HostPort | ActiveTextField::DropInterval => {
+                    ActiveTextField::HostPort
+                    | ActiveTextField::DropInterval
+                    | ActiveTextField::WallBounces
+                    | ActiveTextField::LobbyDropInterval
+                    | ActiveTextField::LobbyWallBounces => {
                         if c.is_ascii_digit() {
                             target.push(c);
                         }
@@ -1334,30 +1805,58 @@ impl IronAngleApp {
                             target.push(c);
                         }
                     }
-                    ActiveTextField::PlayerName | ActiveTextField::PromoCode => {
+                    ActiveTextField::PlayerName
+                    | ActiveTextField::PromoCode
+                    | ActiveTextField::BotName(_)
+                    | ActiveTextField::LobbyBotName(_) => {
                         target.push(c);
                     }
                 }
             }
+            self.apply_lobby_field_update(field, false);
             return true;
         }
 
         false
     }
 
-    fn field_mut(&mut self, field: ActiveTextField) -> &mut String {
+    fn field_mut(&mut self, field: ActiveTextField) -> Option<&mut String> {
         match field {
-            ActiveTextField::PlayerName => &mut self.player_name,
-            ActiveTextField::HostPort => &mut self.host_port_input,
-            ActiveTextField::JoinAddr => &mut self.join_addr_input,
-            ActiveTextField::JoinCode => &mut self.join_code_input,
-            ActiveTextField::PromoCode => &mut self.promo_code_input,
-            ActiveTextField::DropInterval => &mut self.drop_interval_input,
+            ActiveTextField::PlayerName => Some(&mut self.player_name),
+            ActiveTextField::HostPort => Some(&mut self.host_port_input),
+            ActiveTextField::JoinAddr => Some(&mut self.join_addr_input),
+            ActiveTextField::JoinCode => Some(&mut self.join_code_input),
+            ActiveTextField::PromoCode => Some(&mut self.promo_code_input),
+            ActiveTextField::DropInterval => Some(&mut self.drop_interval_input),
+            ActiveTextField::WallBounces => Some(&mut self.wall_bounce_input),
+            ActiveTextField::LobbyDropInterval => Some(&mut self.lobby_drop_interval_input),
+            ActiveTextField::LobbyWallBounces => Some(&mut self.lobby_wall_bounce_input),
+            ActiveTextField::BotName(idx) => self.custom_bots.get_mut(idx).map(|b| &mut b.name),
+            ActiveTextField::LobbyBotName(idx) => self
+                .lobby
+                .as_mut()
+                .and_then(|l| l.config.custom_bots.get_mut(idx))
+                .map(|b| &mut b.name),
         }
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let key_lower = event.keystroke.key.to_lowercase();
+        let key_lower = if is_space_key(&event.keystroke) {
+            "space".to_string()
+        } else {
+            event.keystroke.key.to_lowercase()
+        };
+
+        // Capture key when user is rebinding a control in AYARLAR
+        if let Some(action) = self.rebinding_action {
+            if key_lower != "escape" {
+                self.profile.settings.keys.set(action, key_lower);
+                self.profile.save();
+            }
+            self.rebinding_action = None;
+            cx.notify();
+            return;
+        }
 
         // Global fullscreen toggle: F11 or Alt+Enter
         if key_lower == "f11" || (event.keystroke.modifiers.alt && key_lower == "enter") {
@@ -1375,24 +1874,23 @@ impl IronAngleApp {
             return;
         }
 
+        let keys = self.profile.settings.keys.clone();
+
         // Spectator camera switching while dead in an active round
         if self.is_local_player_dead_in_match() {
-            match key_lower.as_str() {
-                "q" | "left" => {
-                    self.cycle_spectate(-1);
-                    cx.notify();
-                    return;
-                }
-                "e" | "right" => {
-                    self.cycle_spectate(1);
-                    cx.notify();
-                    return;
-                }
-                _ => {}
+            if key_lower == keys.spectate_prev || key_lower == "left" {
+                self.cycle_spectate(-1);
+                cx.notify();
+                return;
+            }
+            if key_lower == keys.spectate_next || key_lower == "right" {
+                self.cycle_spectate(1);
+                cx.notify();
+                return;
             }
         }
 
-        if is_space_key(&event.keystroke) {
+        if key_lower == keys.fire {
             let round_over = self
                 .auth_snapshot
                 .as_ref()
@@ -1409,43 +1907,48 @@ impl IronAngleApp {
             return;
         }
 
-        match key_lower.as_str() {
-            "w" | "up" => self.input.up = true,
-            "s" | "down" => self.input.down = true,
-            "a" | "left" => self.input.left = true,
-            "d" | "right" => self.input.right = true,
-            "e" => {
-                if !event.is_held {
-                    self.input.use_item_latched = true;
-                    let mouse_world = self.current_mouse_world();
-                    self.send_player_input_if_due(mouse_world, true);
-                }
+        if key_lower == keys.forward || key_lower == "up" {
+            self.input.up = true;
+        } else if key_lower == keys.backward || key_lower == "down" {
+            self.input.down = true;
+        } else if key_lower == keys.turn_left || key_lower == "left" {
+            self.input.left = true;
+        } else if key_lower == keys.turn_right || key_lower == "right" {
+            self.input.right = true;
+        } else if key_lower == keys.use_item {
+            if !event.is_held {
+                self.input.use_item_latched = true;
+                let mouse_world = self.current_mouse_world();
+                self.send_player_input_if_due(mouse_world, true);
             }
-            "t" => {
-                self.show_overlay = !self.show_overlay;
+        } else if key_lower == keys.toggle_overlay {
+            self.show_overlay = !self.show_overlay;
+            cx.notify();
+        } else if key_lower == keys.rematch {
+            let round_over = self
+                .auth_snapshot
+                .as_ref()
+                .map(|s| s.phase == MatchPhase::RoundOver)
+                .unwrap_or(false);
+            if round_over {
+                self.request_rematch();
                 cx.notify();
             }
-            "r" => {
-                let round_over = self
-                    .auth_snapshot
-                    .as_ref()
-                    .map(|s| s.phase == MatchPhase::RoundOver)
-                    .unwrap_or(false);
-                if round_over {
-                    self.request_rematch();
-                    cx.notify();
-                }
-            }
-            "escape" => {
-                self.return_to_lobby();
-                cx.notify();
-            }
-            _ => {}
+        } else if key_lower == "escape" {
+            self.return_to_lobby();
+            cx.notify();
         }
     }
 
     fn on_key_up(&mut self, event: &KeyUpEvent, _window: &mut Window, _cx: &mut Context<Self>) {
-        if is_space_key(&event.keystroke) {
+        let key_lower = if is_space_key(&event.keystroke) {
+            "space".to_string()
+        } else {
+            event.keystroke.key.to_lowercase()
+        };
+        let keys = &self.profile.settings.keys;
+
+        if key_lower == keys.fire {
             let was_firing = self.input.is_fire_held();
             self.input.space_fire_held = false;
             if was_firing && !self.input.is_fire_held() && self.screen == AppScreen::InMatch {
@@ -1455,13 +1958,14 @@ impl IronAngleApp {
             return;
         }
 
-        let key = event.keystroke.key.to_lowercase();
-        match key.as_str() {
-            "w" | "up" => self.input.up = false,
-            "s" | "down" => self.input.down = false,
-            "a" | "left" => self.input.left = false,
-            "d" | "right" => self.input.right = false,
-            _ => {}
+        if key_lower == keys.forward || key_lower == "up" {
+            self.input.up = false;
+        } else if key_lower == keys.backward || key_lower == "down" {
+            self.input.down = false;
+        } else if key_lower == keys.turn_left || key_lower == "left" {
+            self.input.left = false;
+        } else if key_lower == keys.turn_right || key_lower == "right" {
+            self.input.right = false;
         }
     }
 
@@ -1506,6 +2010,31 @@ impl IronAngleApp {
         }
     }
 
+    fn on_right_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.input.mouse_screen = Some(event.position);
+        if self.screen == AppScreen::InMatch {
+            if !self.focus_handle.is_focused(window) {
+                self.focus_handle.focus(window, cx);
+            }
+            let round_over = self
+                .auth_snapshot
+                .as_ref()
+                .map(|s| s.phase == MatchPhase::RoundOver)
+                .unwrap_or(false);
+            if !round_over && !self.is_local_player_dead_in_match() {
+                self.input.fire_atgm_latched = true;
+                let mouse_world = Some(self.camera.borrow().screen_to_world(event.position));
+                self.send_player_input_if_due(mouse_world, true);
+            }
+            cx.notify();
+        }
+    }
+
     fn on_mouse_up(
         &mut self,
         event: &MouseUpEvent,
@@ -1523,6 +2052,59 @@ impl IronAngleApp {
         _cx: &mut Context<Self>,
     ) {
         self.release_mouse_fire();
+    }
+
+    fn update_engine_audio(&self) {
+        let effective_volume = if self.profile.settings.muted {
+            0.0
+        } else {
+            self.profile.settings.master_volume.clamp(0.0, 1.0)
+        };
+
+        if self.screen == AppScreen::InMatch {
+            if let (Some(snap), Some(my_id)) = (
+                self.auth_snapshot.as_ref(),
+                self.local_player_id.as_deref(),
+            ) {
+                if snap.phase == MatchPhase::Playing {
+                    if let Some(me) = snap.tanks.iter().find(|t| t.id == my_id && t.alive) {
+                        let max_spd = me.tank_model.spec().max_forward_speed.max(1.0);
+                        let speed_ratio = (me.speed.abs() / max_spd).clamp(0.0, 1.35);
+                        let fwd_input = self.input.up || self.input.down;
+                        let steer_input = self.input.left || self.input.right;
+                        let throttle = if fwd_input {
+                            1.0
+                        } else if steer_input {
+                            0.65
+                        } else {
+                            0.0
+                        };
+                        let steer = if steer_input { 1.0 } else { 0.0 };
+
+                        self.sound.update_engine(EngineAudioTelemetry {
+                            model: me.tank_model,
+                            speed_ratio,
+                            throttle,
+                            steer,
+                            nitro_active: me.nitro_timer > 0.0,
+                            active: true,
+                            volume: effective_volume,
+                        });
+                        return;
+                    }
+                }
+            }
+        }
+
+        self.sound.update_engine(EngineAudioTelemetry {
+            model: self.selected_tank_model,
+            speed_ratio: 0.0,
+            throttle: 0.0,
+            steer: 0.0,
+            nitro_active: false,
+            active: false,
+            volume: effective_volume,
+        });
     }
 }
 
@@ -1549,6 +2131,7 @@ impl Render for IronAngleApp {
 
         self.poll_network_events();
         self.ensure_valid_spectate_target();
+        self.update_engine_audio();
 
         // Clear expired clipboard toast
         let has_copied_toast = self
@@ -1560,12 +2143,12 @@ impl Render for IronAngleApp {
         }
 
         // Smooth vsync animation loop via GPUI's native request_animation_frame
+        // (stays idle at ~0% CPU/GPU on MainMenu when no live network/toast activity is active)
         if self.screen == AppScreen::InMatch
             || self.screen == AppScreen::Lobby
             || self.net.is_connected()
             || self.fetching_rooms
             || has_copied_toast
-            || (self.status_message.is_some() && !self.status_is_error)
         {
             window.request_animation_frame();
         }
@@ -1664,10 +2247,28 @@ impl Render for IronAngleApp {
             .on_key_up(cx.listener(Self::on_key_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up_out))
             .child(content)
     }
+}
+
+fn resolve_lobby_bg_path() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("assets").join("ui").join("lobby_bg.jpg"));
+            if let Some(parent) = dir.parent() {
+                candidates.push(parent.join("assets").join("ui").join("lobby_bg.jpg"));
+                if let Some(gp) = parent.parent() {
+                    candidates.push(gp.join("assets").join("ui").join("lobby_bg.jpg"));
+                }
+            }
+        }
+    }
+    candidates.push(PathBuf::from("assets").join("ui").join("lobby_bg.jpg"));
+    candidates.into_iter().find(|p| p.is_file())
 }
 
 fn main() {

@@ -6,8 +6,8 @@ use game_core::ballistics::{
 use game_core::config::{SHELL_SPEC, TANK_SPEC};
 use game_core::math::{angle_diff, clamp, rad_to_deg};
 use game_core::protocol::{
-    ActiveItemKind, ArmorFace, GameMode, MatchPhase, RoundSummary, SpecialShellKind, TankSnapshot,
-    Team, Winner, WorldSnapshot,
+    ActiveItemKind, ArmorFace, GameMode, GuidanceKind, MatchPhase, RoundSummary, SpecialShellKind,
+    TankSnapshot, Team, Winner, WorldSnapshot,
 };
 use gpui::prelude::*;
 use gpui::{
@@ -707,6 +707,24 @@ fn render_center_scoreboard(
                 .gap(px(6.0))
                 .child(
                     mini_hud_button(
+                        if app.profile.settings.muted {
+                            "🔇"
+                        } else {
+                            "🔊"
+                        },
+                        !app.profile.settings.muted,
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_mute();
+                            cx.notify();
+                        }),
+                    ),
+                )
+                .child(
+                    mini_hud_button(
                         if app.show_overlay {
                             "Katman (T): AÇIK"
                         } else {
@@ -772,6 +790,7 @@ fn render_bottom_hud(
         .child(render_bottom_center(
             app.show_overlay,
             aim_preview,
+            local_tank,
             spectated_tank,
             cx,
         ))
@@ -995,6 +1014,7 @@ fn render_armor_compass_widget(
 fn render_bottom_center(
     show_overlay: bool,
     aim_preview: Option<&ShotPreview>,
+    local_tank: Option<&TankSnapshot>,
     spectated_tank: Option<&TankSnapshot>,
     cx: &mut Context<IronAngleApp>,
 ) -> impl IntoElement {
@@ -1109,6 +1129,78 @@ fn render_bottom_center(
         }
     }
 
+    // Dedicated TOW / ATGM (Sağ Tık) cooldown weapon bar for Light/IFV vehicles!
+    if spectated_tank.is_none() {
+        if let Some(me) = local_tank.filter(|t| t.alive) {
+            if let Some(atgm) = me.tank_model.spec().atgm {
+                let ready = me.atgm_cooldown <= 0.02;
+                let ratio = clamp(1.0 - me.atgm_cooldown / atgm.reload_secs.max(0.1), 0.0, 1.0);
+                let guidance_txt = match atgm.guidance {
+                    GuidanceKind::WireGuided => "TELLİ",
+                    GuidanceKind::LaserGuided => "LAZER",
+                };
+                let bar_col = if ready {
+                    hex_hsla(0x22c55e, 1.0)
+                } else {
+                    hex_hsla(0xf59e0b, 1.0)
+                };
+                let border_col = if ready {
+                    hex_hsla(0x4ade80, 0.85)
+                } else {
+                    hex_hsla(0xf59e0b, 0.45)
+                };
+                col = col.child(
+                    panel_box()
+                        .w(px(360.0))
+                        .px(px(12.0))
+                        .py(px(7.0))
+                        .border_color(border_col)
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(9.0))
+                        .child(badge_pill(
+                            "TOW / ATGM (Sağ Tık)",
+                            if ready {
+                                hex_hsla(0x22c55e, 1.0)
+                            } else {
+                                hex_hsla(0xf59e0b, 1.0)
+                            },
+                        ))
+                        .child(badge_pill(
+                            guidance_txt,
+                            match atgm.guidance {
+                                GuidanceKind::WireGuided => hex_hsla(0x38bdf8, 1.0),
+                                GuidanceKind::LaserGuided => hex_hsla(0xf43f5e, 1.0),
+                            },
+                        ))
+                        .child(div().flex_1().child(progress_bar(ratio, bar_col, 7.0)))
+                        .child(
+                            div()
+                                .w(px(52.0))
+                                .text_right()
+                                .text_size(px(11.5))
+                                .font_weight(gpui::FontWeight::BLACK)
+                                .text_color(if ready {
+                                    rgb(0x4ade80)
+                                } else {
+                                    rgb(0xfbbf24)
+                                })
+                                .child(if ready {
+                                    "HAZIR!".to_string()
+                                } else {
+                                    format!("{:.1}s", me.atgm_cooldown)
+                                }),
+                        ),
+                );
+            }
+        }
+    }
+
+    let has_atgm = local_tank
+        .map(|t| t.tank_model.spec().atgm.is_some())
+        .unwrap_or(false);
+
     col.child(
         panel_box()
             .px(px(12.0))
@@ -1117,6 +1209,8 @@ fn render_bottom_center(
             .text_color(rgb(0x94a3b8))
             .child(if spectated_tank.is_some() {
                 "Q / E · ◀ / ▶ · Sol Tık Kamera Değiştir · F11 Tam Ekran · ESC Lobi"
+            } else if has_atgm {
+                "WASD Hareket · Sol Tık Otomatik Top · Sağ Tık ATGM/TOW (Fare Takipli) · T Katman · F11 Tam Ekran"
             } else {
                 "WASD Hareket · Fare Nişan · Sol Tık/Boşluk Ateş · T Katman · F11 Tam Ekran · R Yeni Tur"
             }),

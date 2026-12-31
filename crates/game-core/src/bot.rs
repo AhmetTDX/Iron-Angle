@@ -434,6 +434,7 @@ pub fn compute_bot_input(
             aim_x,
             aim_y,
             fire,
+            fire_atgm: false,
             use_item: false,
         },
         ai_label,

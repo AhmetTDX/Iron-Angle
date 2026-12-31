@@ -4,20 +4,27 @@ use std::f32::consts::TAU;
 use std::rc::Rc;
 use std::sync::Arc;
 
-#[path = "tank_models_25d.rs"]
-mod tank_models_25d;
+#[path = "tank_models_tr_ru.rs"]
+mod tank_models_tr_ru;
+#[path = "tank_models_us_de.rs"]
+mod tank_models_us_de;
+#[path = "tank_models_uk.rs"]
+mod tank_models_uk;
+#[path = "tank_sprites.rs"]
+mod tank_sprites;
 
 use game_core::ballistics::{ImpactOutcome, ShotPreview};
 use game_core::config::{ArenaConfig, ArenaTheme, Obstacle, ObstacleKind, TreeProp, TANK_SPEC};
 use game_core::math::{clamp, lerp};
 use game_core::protocol::{
-    CombatEvent, DropItemKind, GameMode, MineSnapshot, Nation, ShellSnapshot, SpecialShellKind,
-    SupplyDropSnapshot, TankModel, TankSnapshot, TankVisualStyle, Team, WorldSnapshot,
+    AtgmSnapshot, CombatEvent, DropItemKind, GameMode, GuidanceKind, MineSnapshot, Nation,
+    ShellSnapshot, SpecialShellKind, SupplyDropSnapshot, TankModel, TankModelId, TankSnapshot,
+    TankStats, TankVisualStyle, Team, WorldSnapshot,
 };
 use gpui::{
-    canvas, fill, font, hsla, point, px, quad, size, transparent_black, App, BorderStyle, Bounds,
-    Corners, Edges, FontWeight, Hsla, IntoElement, PathBuilder, Pixels, Point, SharedString,
-    Styled, TextAlign, TextRun, Window,
+    canvas, div, fill, font, hsla, point, px, quad, size, transparent_black, App, BorderStyle,
+    Bounds, Corners, Edges, FontWeight, Hsla, IntoElement, ParentElement, PathBuilder, Pixels,
+    Point, SharedString, Styled, TextAlign, TextRun, Window,
 };
 
 #[derive(Clone, Debug)]
@@ -489,6 +496,36 @@ impl VfxState {
                         14.0,
                     );
                 }
+                CombatEvent::AtgmFired {
+                    tank_id,
+                    x,
+                    y,
+                    angle,
+                    guidance,
+                } => {
+                    self.spawn_muzzle_blast(*x, *y, *angle);
+                    if local_player_id == Some(tank_id.as_str()) {
+                        camera.shake = camera.shake.max(4.5);
+                    }
+                    let lbl = match guidance {
+                        GuidanceKind::WireGuided => "TOW FIRLATILDI!",
+                        GuidanceKind::LaserGuided => "ATGM FIRLATILDI!",
+                    };
+                    self.add_float_text(
+                        *x,
+                        *y - 24.0,
+                        lbl.to_string(),
+                        hex_hsla(0xf59e0b, 1.0),
+                        13.5,
+                    );
+                }
+                CombatEvent::AtgmGuidanceLost { x, y, guidance, .. } => {
+                    let (lbl, col) = match guidance {
+                        GuidanceKind::WireGuided => ("TEL KOPTU!", hex_hsla(0xf87171, 1.0)),
+                        GuidanceKind::LaserGuided => ("GÖRÜŞ KAYBOLDU!", hex_hsla(0xfbbf24, 1.0)),
+                    };
+                    self.add_float_text(*x, *y - 22.0, lbl.to_string(), col, 14.5);
+                }
                 CombatEvent::RoundOver { .. } => {}
             }
         }
@@ -895,21 +932,27 @@ pub fn render_arena_canvas(
                 }
             }
 
-            // 6. 2.5D Extruded Obstacles (depth-sorted by index, skip water which is drawn on ground!)
-            let mut order: Vec<usize> = (0..data.arena.obstacles.len())
-                .filter(|&i| {
-                    let o = &data.arena.obstacles[i];
-                    o.kind != ObstacleKind::Water && painter.is_visible_rect(o.x, o.y, o.w, o.h, 80.0)
+            // 6. 2.5D Extruded Obstacles (depth-sorted by squared distance without sqrt; skip water)
+            let mut order: Vec<(usize, f32)> = data
+                .arena
+                .obstacles
+                .iter()
+                .enumerate()
+                .filter_map(|(i, o)| {
+                    if o.kind == ObstacleKind::Water
+                        || !painter.is_visible_rect(o.x, o.y, o.w, o.h, 80.0)
+                    {
+                        return None;
+                    }
+                    let dx = o.x + o.w * 0.5 - cam.cam_x;
+                    let dy = o.y + o.h * 0.5 - cam.cam_y;
+                    Some((i, dx * dx + dy * dy))
                 })
                 .collect();
-            order.sort_by(|&a, &b| {
-                let oa = &data.arena.obstacles[a];
-                let ob = &data.arena.obstacles[b];
-                let da = (oa.x + oa.w * 0.5 - cam.cam_x).hypot(oa.y + oa.h * 0.5 - cam.cam_y);
-                let db = (ob.x + ob.w * 0.5 - cam.cam_x).hypot(ob.y + ob.h * 0.5 - cam.cam_y);
-                db.partial_cmp(&da).unwrap_or(std::cmp::Ordering::Equal)
+            order.sort_unstable_by(|a, b| {
+                b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
             });
-            for idx in order {
+            for (idx, _) in order {
                 painter.draw_obstacle_25d(window, &data.arena.obstacles[idx], data.arena.theme);
             }
 
@@ -918,11 +961,14 @@ pub fn render_arena_canvas(
                 painter.draw_trees_25d(window, &data.arena.trees, data.arena.theme);
             }
 
-            // 7. Glowing AP Shells & Tracers
+            // 7. Glowing AP Shells & Tracers + Guided ATGM/TOW Missiles
             for shell in &data.snapshot.shells {
                 if painter.is_visible_point(shell.x, shell.y, 80.0) {
                     painter.draw_shell(window, shell);
                 }
+            }
+            for atgm in &data.snapshot.atgms {
+                painter.draw_atgm(window, atgm, &data.snapshot.tanks, data.snapshot.time);
             }
 
             // 8. Expanding shock/ricochet rings (GPU quads) & batched spark/smoke particles
@@ -948,6 +994,137 @@ pub fn render_arena_canvas(
         },
     )
     .size_full()
+}
+
+/// Renders a live procedural 2.5D tactical tank model preview inside a GPUI `canvas`
+/// for Main Menu & Waiting Room vehicle cards (no sprites, no HP bar, no frontal arc).
+pub fn render_tank_preview_canvas(
+    model: TankModel,
+    height_px: f32,
+    unlocked: bool,
+) -> impl IntoElement {
+    div()
+        .w_full()
+        .h(px(height_px))
+        .rounded(px(2.0))
+        .overflow_hidden()
+        .child(
+            canvas(
+                move |bounds, _window, _cx| bounds,
+                move |bounds, _, window, _cx| {
+                    let bw: f32 = bounds.size.width.into();
+                    let bh: f32 = bounds.size.height.into();
+                    if bw <= 1.0 || bh <= 1.0 {
+                        return;
+                    }
+                    let ox: f32 = bounds.origin.x.into();
+                    let oy: f32 = bounds.origin.y.into();
+
+                    // 1. Subtle dark tactical blueprint backdrop + crisp hairline border
+                    window.paint_quad(quad(
+                        bounds,
+                        Corners::all(px(2.0)),
+                        hex_hsla(0x0a0e0d, 0.72),
+                        Edges::all(px(1.0)),
+                        hex_hsla(0xd6dcd6, 0.10),
+                        BorderStyle::Solid,
+                    ));
+
+                    // 2. Faint blueprint grid + center crosshair
+                    let cx_px = ox + bw * 0.5;
+                    let cy_px = oy + bh * 0.5;
+                    let mut grid_pb = PathBuilder::stroke(px(1.0));
+                    let step = 20.0_f32;
+                    let mut gx = step;
+                    while gx < bw * 0.5 {
+                        grid_pb.move_to(point(px(cx_px + gx), px(oy + 1.0)));
+                        grid_pb.line_to(point(px(cx_px + gx), px(oy + bh - 1.0)));
+                        grid_pb.move_to(point(px(cx_px - gx), px(oy + 1.0)));
+                        grid_pb.line_to(point(px(cx_px - gx), px(oy + bh - 1.0)));
+                        gx += step;
+                    }
+                    let mut gy = step;
+                    while gy < bh * 0.5 {
+                        grid_pb.move_to(point(px(ox + 1.0), px(cy_px + gy)));
+                        grid_pb.line_to(point(px(ox + bw - 1.0), px(cy_px + gy)));
+                        grid_pb.move_to(point(px(ox + 1.0), px(cy_px - gy)));
+                        grid_pb.line_to(point(px(ox + bw - 1.0), px(cy_px - gy)));
+                        gy += step;
+                    }
+                    if let Ok(path) = grid_pb.build() {
+                        window.paint_path(path, hex_hsla(0x9aa39a, 0.065));
+                    }
+
+                    let mut cross_pb = PathBuilder::stroke(px(1.0));
+                    cross_pb.move_to(point(px(ox + 2.0), px(cy_px)));
+                    cross_pb.line_to(point(px(ox + bw - 2.0), px(cy_px)));
+                    cross_pb.move_to(point(px(cx_px), px(oy + 2.0)));
+                    cross_pb.line_to(point(px(cx_px), px(oy + bh - 2.0)));
+                    if let Ok(path) = cross_pb.build() {
+                        window.paint_path(path, hex_hsla(0xe5a93b, 0.11));
+                    }
+
+                    // 3. Lightweight Canvas25D centered at (0.0, 0.0) with auto-fit zoom
+                    let zoom = ((bw / 128.0).min(bh / 78.0)).clamp(0.38, 1.15);
+                    let painter = Canvas25D {
+                        bounds,
+                        cam_x: 0.0,
+                        cam_y: 0.0,
+                        zoom,
+                        shake_x: 0.0,
+                        shake_y: 0.0,
+                        view_min_x: -200.0,
+                        view_max_x: 200.0,
+                        view_min_y: -200.0,
+                        view_max_y: 200.0,
+                    };
+
+                    // 4. Synthetic TankSnapshot angled stylishly (ATGM pods glow amber!)
+                    let spec = model.spec();
+                    let tank = TankSnapshot {
+                        id: String::new(),
+                        name: String::new(),
+                        team: Team::Blue,
+                        tank_model: model,
+                        is_bot: false,
+                        x: -5.0,
+                        y: 4.0,
+                        vx: 0.0,
+                        vy: 0.0,
+                        speed: 0.0,
+                        hull_angle: -0.32,
+                        turret_angle: -0.14,
+                        hp: spec.max_hp,
+                        max_hp: spec.max_hp,
+                        alive: true,
+                        reload_timer: 0.0,
+                        atgm_cooldown: 0.0,
+                        recoil: 0.0,
+                        hit_flash: 0.0,
+                        ricochet_flash: 0.0,
+                        ai_state_label: String::new(),
+                        stats: TankStats::default(),
+                        loaded_special_shell: SpecialShellKind::Normal,
+                        active_item: None,
+                        nitro_timer: 0.0,
+                    };
+
+                    painter.draw_tank_procedural_25d_body(
+                        window,
+                        &tank,
+                        GameMode::OneVsOne,
+                        false,
+                        false,
+                    );
+
+                    // 5. Subtle silhouette dim overlay for locked vehicles
+                    if !unlocked {
+                        window.paint_quad(fill(bounds, hex_hsla(0x080c0b, 0.35)));
+                    }
+                },
+            )
+            .size_full(),
+        )
 }
 
 struct Canvas25D {
@@ -1175,11 +1352,15 @@ impl Canvas25D {
         stroke_w: f32,
         color: Hsla,
     ) {
+        let c = angle.cos();
+        let s = angle.sin();
+        let x1 = x0 + w;
+        let y1 = y0 + h;
         let pts = [
-            self.w2s_rot(cx, cy, angle, x0, y0, lift_y),
-            self.w2s_rot(cx, cy, angle, x0 + w, y0, lift_y),
-            self.w2s_rot(cx, cy, angle, x0 + w, y0 + h, lift_y),
-            self.w2s_rot(cx, cy, angle, x0, y0 + h, lift_y),
+            self.w2s(cx + x0 * c - y0 * s, cy + lift_y + x0 * s + y0 * c),
+            self.w2s(cx + x1 * c - y0 * s, cy + lift_y + x1 * s + y0 * c),
+            self.w2s(cx + x1 * c - y1 * s, cy + lift_y + x1 * s + y1 * c),
+            self.w2s(cx + x0 * c - y1 * s, cy + lift_y + x0 * s + y1 * c),
         ];
         self.stroke_poly(window, &pts, stroke_w, color);
     }
@@ -1836,6 +2017,50 @@ impl Canvas25D {
     }
 
     fn draw_trees_25d(&self, window: &mut Window, trees: &[TreeProp], theme: ArenaTheme) {
+        let lift_y = -12.0;
+        if theme == ArenaTheme::Desert {
+            // Precompute 7 starburst palm frond directions once & batch all fronds into 2 PathBuilders
+            let frond_dirs: [(f32, f32); 7] = std::array::from_fn(|i| {
+                let a = (i as f32 / 7.0) * TAU + 0.3;
+                (a.cos(), a.sin())
+            });
+            let mut frond_pb = PathBuilder::stroke(px((4.6 * self.zoom).max(2.0)));
+            let mut hi_pb = PathBuilder::stroke(px((2.0 * self.zoom).max(1.0)));
+            let mut has_palms = false;
+
+            for t in trees {
+                if !self.is_visible_point(t.x, t.y, t.radius + 30.0) {
+                    continue;
+                }
+                has_palms = true;
+                self.fill_circle_quad(window, t.x + 10.0, t.y + 11.0, t.radius * 0.96, hex_hsla(0x091208, 0.36));
+                self.fill_circle_quad(window, t.x, t.y, t.radius * 0.24, hex_hsla(0x5c4028, 0.88));
+                let center = self.w2s(t.x, t.y + lift_y);
+                let r_outer = t.radius * 1.05;
+                let r_inner = t.radius * 0.82;
+                for &(dc, ds) in &frond_dirs {
+                    frond_pb.move_to(center);
+                    frond_pb.line_to(self.w2s(t.x + dc * r_outer, t.y + lift_y + ds * r_outer));
+                    hi_pb.move_to(center);
+                    hi_pb.line_to(self.w2s(t.x + dc * r_inner, t.y + lift_y + ds * r_inner));
+                }
+            }
+            if has_palms {
+                if let Ok(path) = frond_pb.build() {
+                    window.paint_path(path, hex_hsla(0x36692c, 0.90));
+                }
+                if let Ok(path) = hi_pb.build() {
+                    window.paint_path(path, hex_hsla(0x5b9445, 0.85));
+                }
+                for t in trees {
+                    if self.is_visible_point(t.x, t.y, t.radius + 30.0) {
+                        self.fill_circle_quad(window, t.x, t.y + lift_y, t.radius * 0.24, hex_hsla(0x5e4226, 0.95));
+                    }
+                }
+            }
+            return;
+        }
+
         for t in trees {
             if !self.is_visible_point(t.x, t.y, t.radius + 30.0) {
                 continue;
@@ -1844,42 +2069,178 @@ impl Canvas25D {
             self.fill_circle_quad(window, t.x + 10.0, t.y + 11.0, t.radius * 0.96, hex_hsla(0x091208, 0.36));
             // Trunk base hint
             self.fill_circle_quad(window, t.x, t.y, t.radius * 0.24, hex_hsla(0x5c4028, 0.88));
-            let lift_y = -12.0;
+            // Layered leafy forest canopy
+            self.fill_circle_quad(window, t.x, t.y + lift_y, t.radius, hex_hsla(0x1e4d23, 0.88));
+            self.fill_circle_quad(window, t.x - t.radius * 0.22, t.y + lift_y - t.radius * 0.16, t.radius * 0.72, hex_hsla(0x2b6b30, 0.88));
+            self.fill_circle_quad(window, t.x + t.radius * 0.24, t.y + lift_y + t.radius * 0.12, t.radius * 0.62, hex_hsla(0x265e2b, 0.86));
+            self.fill_circle_quad(window, t.x - t.radius * 0.16, t.y + lift_y - t.radius * 0.26, t.radius * 0.42, hex_hsla(0x408c42, 0.78));
+            self.stroke_circle_quad(window, t.x, t.y + lift_y, t.radius, 1.5, hex_hsla(0x133317, 0.75));
+        }
+    }
 
-            if theme == ArenaTheme::Desert {
-                // Starburst desert oasis palm fronds!
-                let mut frond_pb = PathBuilder::stroke(px((4.6 * self.zoom).max(2.0)));
-                for i in 0..7 {
-                    let a = (i as f32 / 7.0) * TAU + 0.3;
-                    frond_pb.move_to(self.w2s(t.x, t.y + lift_y));
-                    frond_pb.line_to(self.w2s(
-                        t.x + a.cos() * t.radius * 1.05,
-                        t.y + lift_y + a.sin() * t.radius * 1.05,
-                    ));
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn fill_rot_poly(
+        &self,
+        window: &mut Window,
+        cx: f32,
+        cy: f32,
+        angle: f32,
+        local_pts: &[(f32, f32)],
+        y_lift: f32,
+        color: Hsla,
+    ) {
+        if local_pts.len() < 3 {
+            return;
+        }
+        let c = angle.cos();
+        let s = angle.sin();
+        let mut b = PathBuilder::fill();
+        let (x0, y0) = local_pts[0];
+        b.move_to(self.w2s(cx + x0 * c - y0 * s, cy + y_lift + x0 * s + y0 * c));
+        for &(lx, ly) in &local_pts[1..] {
+            b.line_to(self.w2s(cx + lx * c - ly * s, cy + y_lift + lx * s + ly * c));
+        }
+        b.close();
+        if let Ok(path) = b.build() {
+            window.paint_path(path, color);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn stroke_rot_poly(
+        &self,
+        window: &mut Window,
+        cx: f32,
+        cy: f32,
+        angle: f32,
+        local_pts: &[(f32, f32)],
+        y_lift: f32,
+        width: f32,
+        color: Hsla,
+    ) {
+        if local_pts.len() < 2 {
+            return;
+        }
+        let c = angle.cos();
+        let s = angle.sin();
+        let mut b = PathBuilder::stroke(px((width * self.zoom).max(1.0)));
+        let (x0, y0) = local_pts[0];
+        b.move_to(self.w2s(cx + x0 * c - y0 * s, cy + y_lift + x0 * s + y0 * c));
+        for &(lx, ly) in &local_pts[1..] {
+            b.line_to(self.w2s(cx + lx * c - ly * s, cy + y_lift + lx * s + ly * c));
+        }
+        b.close();
+        if let Ok(path) = b.build() {
+            window.paint_path(path, color);
+        }
+    }
+
+    pub(super) fn wheeled_8x8_axle_xs(model: TankModelId) -> [f32; 4] {
+        match model {
+            TankModelId::RuBtr90 => [-28.0, -13.0, 9.5, 24.5],
+            _ => [-27.0, -9.5, 8.0, 25.5],
+        }
+    }
+
+    /// Draws ground-level 8x8 off-road rubber tires, axles, tread lugs, sidewalls, hubs,
+    /// and a narrow V-hull underbody for wheeled armored vehicles (NO steel tracks!).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_wheeled_8x8_chassis_25d(
+        &self,
+        window: &mut Window,
+        tank: &TankSnapshot,
+        palette: &TankPalette,
+        vhx: f32,
+        vhy: f32,
+        hc: f32,
+        hs: f32,
+    ) {
+        let ink = hex_hsla(0x0d1217, 0.96);
+        let axles = Self::wheeled_8x8_axle_xs(tank.tank_model);
+        let tire_len = 12.2_f32;
+        let tire_w = 6.6_f32;
+        let left_y = -vhy - 2.8;
+        let right_y = vhy - tire_w + 2.8;
+
+        // 1. Cross-axles & suspension struts
+        {
+            let mut axle_pb = PathBuilder::fill();
+            for &ax in &axles {
+                self.push_rot_rect_to_builder(
+                    &mut axle_pb, tank.x, tank.y, hc, hs,
+                    ax - 1.8, -vhy + 0.5, 3.6, vhy * 2.0 - 1.0, 0.0,
+                );
+            }
+            if let Ok(path) = axle_pb.build() {
+                window.paint_path(path, hex_hsla(0x1b212b, 0.96));
+            }
+        }
+
+        // 2. Narrow lower V-hull underbody belly (leaves open gaps between all 4 wheels per side)
+        self.fill_rot_rect(
+            window, tank.x, tank.y, tank.hull_angle,
+            -vhx + 4.0, -vhy + 4.4, vhx * 2.0 - 8.0, vhy * 2.0 - 8.8,
+            0.0, palette.hull_dark,
+        );
+
+        // 3. Rubber tire contact shadows
+        {
+            let mut sh_pb = PathBuilder::fill();
+            for &ax in &axles {
+                let x0 = ax - tire_len * 0.5;
+                self.push_rot_rect_to_builder(&mut sh_pb, tank.x + 2.5, tank.y + 3.0, hc, hs, x0, left_y, tire_len, tire_w, 0.0);
+                self.push_rot_rect_to_builder(&mut sh_pb, tank.x + 2.5, tank.y + 3.0, hc, hs, x0, right_y, tire_len, tire_w, 0.0);
+            }
+            if let Ok(path) = sh_pb.build() {
+                window.paint_path(path, hex_hsla(0x000000, 0.44));
+            }
+        }
+
+        // 4. 8 distinct chunky off-road rubber tires with crisp inked outlines
+        for &ax in &axles {
+            let x0 = ax - tire_len * 0.5;
+            let x1 = ax + tire_len * 0.5;
+            for &ty0 in &[left_y, right_y] {
+                let ty1 = ty0 + tire_w;
+                let tire_poly: [(f32, f32); 8] = [
+                    (x0 + 1.8, ty0),
+                    (x1 - 1.8, ty0),
+                    (x1, ty0 + 1.4),
+                    (x1, ty1 - 1.4),
+                    (x1 - 1.8, ty1),
+                    (x0 + 1.8, ty1),
+                    (x0, ty1 - 1.4),
+                    (x0, ty0 + 1.4),
+                ];
+                self.fill_rot_poly(window, tank.x, tank.y, tank.hull_angle, &tire_poly, -0.8, hex_hsla(0x141921, 1.0));
+                self.stroke_rot_poly(window, tank.x, tank.y, tank.hull_angle, &tire_poly, -0.8, 1.4, ink);
+            }
+        }
+
+        // 5. Outer rubber sidewall highlight + off-road tread lugs + metallic wheel hub caps
+        {
+            let mut sidewall_pb = PathBuilder::fill();
+            let mut tread_pb = PathBuilder::fill();
+            let mut hub_pb = PathBuilder::fill();
+            for &ax in &axles {
+                let x0 = ax - tire_len * 0.5;
+                self.push_rot_rect_to_builder(&mut sidewall_pb, tank.x, tank.y, hc, hs, x0 + 1.6, left_y + 0.5, tire_len - 3.2, 1.6, -1.0);
+                self.push_rot_rect_to_builder(&mut sidewall_pb, tank.x, tank.y, hc, hs, x0 + 1.6, right_y + tire_w - 2.1, tire_len - 3.2, 1.6, -1.0);
+                for &dx in &[-3.6, 0.0, 3.6] {
+                    self.push_rot_rect_to_builder(&mut tread_pb, tank.x, tank.y, hc, hs, ax + dx - 1.0, left_y + 2.0, 2.0, tire_w - 2.6, -1.0);
+                    self.push_rot_rect_to_builder(&mut tread_pb, tank.x, tank.y, hc, hs, ax + dx - 1.0, right_y + 0.6, 2.0, tire_w - 2.6, -1.0);
                 }
-                if let Ok(path) = frond_pb.build() {
-                    window.paint_path(path, hex_hsla(0x36692c, 0.90));
-                }
-                let mut hi_pb = PathBuilder::stroke(px((2.0 * self.zoom).max(1.0)));
-                for i in 0..7 {
-                    let a = (i as f32 / 7.0) * TAU + 0.3;
-                    hi_pb.move_to(self.w2s(t.x, t.y + lift_y));
-                    hi_pb.line_to(self.w2s(
-                        t.x + a.cos() * t.radius * 0.82,
-                        t.y + lift_y + a.sin() * t.radius * 0.82,
-                    ));
-                }
-                if let Ok(path) = hi_pb.build() {
-                    window.paint_path(path, hex_hsla(0x5b9445, 0.85));
-                }
-                self.fill_circle_quad(window, t.x, t.y + lift_y, t.radius * 0.24, hex_hsla(0x5e4226, 0.95));
-            } else {
-                // Layered leafy forest canopy
-                self.fill_circle_quad(window, t.x, t.y + lift_y, t.radius, hex_hsla(0x1e4d23, 0.88));
-                self.fill_circle_quad(window, t.x - t.radius * 0.22, t.y + lift_y - t.radius * 0.16, t.radius * 0.72, hex_hsla(0x2b6b30, 0.88));
-                self.fill_circle_quad(window, t.x + t.radius * 0.24, t.y + lift_y + t.radius * 0.12, t.radius * 0.62, hex_hsla(0x265e2b, 0.86));
-                self.fill_circle_quad(window, t.x - t.radius * 0.16, t.y + lift_y - t.radius * 0.26, t.radius * 0.42, hex_hsla(0x408c42, 0.78));
-                self.stroke_circle_quad(window, t.x, t.y + lift_y, t.radius, 1.5, hex_hsla(0x133317, 0.75));
+                self.push_rot_rect_to_builder(&mut hub_pb, tank.x, tank.y, hc, hs, ax - 1.7, left_y + 0.2, 3.4, 1.5, -1.1);
+                self.push_rot_rect_to_builder(&mut hub_pb, tank.x, tank.y, hc, hs, ax - 1.7, right_y + tire_w - 1.7, 3.4, 1.5, -1.1);
+            }
+            if let Ok(path) = sidewall_pb.build() {
+                window.paint_path(path, hex_hsla(0x28313e, 0.90));
+            }
+            if let Ok(path) = tread_pb.build() {
+                window.paint_path(path, hex_hsla(0x364152, 0.86));
+            }
+            if let Ok(path) = hub_pb.build() {
+                window.paint_path(path, hex_hsla(0x64748b, 0.92));
             }
         }
     }
@@ -1896,7 +2257,267 @@ impl Canvas25D {
         let spec = tank.tank_model.spec();
         let hx = spec.half_length;
         let hy = spec.half_width;
-        let barrel_len = spec.barrel_length;
+        let palette = if mode == GameMode::TwoVsTwo {
+            tank_palette(tank.team, tank.alive)
+        } else {
+            realistic_tank_palette(tank.tank_model, tank.team, tank.alive)
+        };
+        let tc = tank.turret_angle.cos();
+        let ts = tank.turret_angle.sin();
+
+        // Authentic real-world top-down hull proportions (collision OBB stays identical & fair)
+        let style = tank.tank_model.visual_style();
+        let (vhx, vhy) = if tank.tank_model == TankModelId::DeWiesel1a2Tow {
+            // Ultra-compact tracked TOW weapon carrier!
+            (hx - 9.0, hy - 6.5)
+        } else {
+            match style {
+                TankVisualStyle::M48Patton | TankVisualStyle::M60Patton => (hx + 0.5, hy + 0.5),
+                TankVisualStyle::M60TmSabra => (hx + 1.5, hy + 1.0),
+                TankVisualStyle::Abrams => (hx + 3.0, hy + 2.2),
+                TankVisualStyle::SovietEarly | TankVisualStyle::T72Series => (hx - 2.5, hy - 1.0),
+                TankVisualStyle::T80U => (hx - 1.8, hy - 0.5),
+                TankVisualStyle::T90MProryv => (hx - 1.5, hy + 0.5),
+                TankVisualStyle::Leopard1 => (hx + 2.0, hy - 1.0),
+                TankVisualStyle::Leopard2A4 | TankVisualStyle::Leopard2Arrow => (hx + 3.2, hy + 1.6),
+                TankVisualStyle::Altay => (hx + 3.4, hy + 1.8),
+                TankVisualStyle::CenturionVickers => (hx + 1.2, hy + 0.2),
+                TankVisualStyle::Chieftain => (hx + 2.5, hy + 1.2),
+                TankVisualStyle::Challenger => (hx + 3.2, hy + 2.0),
+                TankVisualStyle::LightIfvTracked => (hx - 3.5, hy - 2.5),
+                TankVisualStyle::LightIfvWheeled => (hx - 1.5, hy - 3.0),
+            }
+        };
+
+        // Fast-path: High-FPS Blender-rendered 24-frame directional 3D cel-shaded sprites!
+        if let Some(sprites) = tank_sprites::get_tank_sprites(tank.tank_model) {
+            let hull_lift = -5.0;
+            let recoil_dist = tank.recoil * 10.0;
+            let sprite_world = 112.0_f32;
+            let half_sp = sprite_world * 0.5;
+
+            // 1. Soft grounded contact shadow
+            self.fill_rot_rect(
+                window,
+                tank.x + 5.5,
+                tank.y + 7.5,
+                tank.hull_angle,
+                -vhx - 1.5,
+                -vhy - 1.5,
+                vhx * 2.0 + 3.0,
+                vhy * 2.0 + 3.0,
+                0.0,
+                hex_hsla(0x000000, 0.36),
+            );
+
+            // 2. Team identification ring (crisp & unmistakable in 2v2; subtle local marker otherwise)
+            if tank.alive {
+                if mode == GameMode::TwoVsTwo {
+                    let ring_col = team_accent_color(tank.team);
+                    self.fill_circle_quad(window, tank.x, tank.y + 3.0, vhx + 7.5, ring_col.opacity(0.14));
+                    self.stroke_circle_quad(window, tank.x, tank.y + 3.0, vhx + 7.5, 2.8, ring_col.opacity(0.88));
+                } else if is_local {
+                    self.stroke_circle_quad(
+                        window,
+                        tank.x,
+                        tank.y + 3.0,
+                        vhx + 7.0,
+                        1.8,
+                        palette.accent.opacity(0.45),
+                    );
+                }
+            }
+
+            // 3. Subtle frontal armor arc when tactical overlay enabled
+            if show_overlay && tank.alive {
+                let arc_col = palette.accent.opacity(if is_local { 0.38 } else { 0.22 });
+                let r = vhx + 13.0;
+                let mut pb = PathBuilder::stroke(px((2.0 * self.zoom).max(1.2)));
+                let steps = 8;
+                for i in 0..=steps {
+                    let t = -0.58 + (i as f32 / steps as f32) * 1.16;
+                    let a = tank.hull_angle + t;
+                    let p = self.w2s(tank.x + a.cos() * r, tank.y + a.sin() * r);
+                    if i == 0 {
+                        pb.move_to(p);
+                    } else {
+                        pb.line_to(p);
+                    }
+                }
+                if let Ok(path) = pb.build() {
+                    window.paint_path(path, arc_col);
+                }
+            }
+
+            // 4. Blender-rendered 3D Hull Sprite
+            let hull_frame = tank_sprites::angle_to_frame(tank.hull_angle, sprites.frame_count);
+            let hull_bounds = self.rect_bounds(
+                tank.x - half_sp,
+                tank.y - half_sp,
+                sprite_world,
+                sprite_world,
+            );
+            let _ = window.paint_image(
+                hull_bounds,
+                hull_bounds,
+                Corners::default(),
+                Arc::clone(&sprites.hull),
+                hull_frame,
+                !tank.alive,
+            );
+
+            // 5. Nitro exhaust flame jet behind hull when active
+            if tank.alive && tank.nitro_timer > 0.01 {
+                self.fill_rot_rect(
+                    window, tank.x, tank.y, tank.hull_angle,
+                    -vhx - 16.0, -8.5, 16.0, 5.5, hull_lift + 1.0, hex_hsla(0x38bdf8, 0.85),
+                );
+                self.fill_rot_rect(
+                    window, tank.x, tank.y, tank.hull_angle,
+                    -vhx - 16.0, 3.0, 16.0, 5.5, hull_lift + 1.0, hex_hsla(0x38bdf8, 0.85),
+                );
+                self.fill_rot_rect(
+                    window, tank.x, tank.y, tank.hull_angle,
+                    -vhx - 10.0, -7.2, 10.0, 3.0, hull_lift + 1.0, hex_hsla(0xe0f2fe, 0.95),
+                );
+                self.fill_rot_rect(
+                    window, tank.x, tank.y, tank.hull_angle,
+                    -vhx - 10.0, 4.2, 10.0, 3.0, hull_lift + 1.0, hex_hsla(0xe0f2fe, 0.95),
+                );
+            }
+
+            // 6. Blender-rendered 3D Turret Sprite (aligned on turret ring + barrel recoil kick!)
+            let turret_frame = tank_sprites::angle_to_frame(tank.turret_angle, sprites.frame_count);
+            let tx = tank.x - tc * recoil_dist * 0.65;
+            let ty = tank.y - ts * recoil_dist * 0.65;
+            let turret_bounds = self.rect_bounds(
+                tx - half_sp,
+                ty - half_sp,
+                sprite_world,
+                sprite_world,
+            );
+            let _ = window.paint_image(
+                turret_bounds,
+                turret_bounds,
+                Corners::default(),
+                Arc::clone(&sprites.turret),
+                turret_frame,
+                !tank.alive,
+            );
+
+            // 7. Hit / ricochet feedback ring
+            if tank.ricochet_flash > 0.01 {
+                let alpha = (tank.ricochet_flash * 0.85).min(0.95);
+                self.stroke_circle_quad(window, tank.x, tank.y, vhx + 9.0, 3.2, hex_hsla(0x22d3ee, alpha));
+                self.fill_circle_quad(window, tank.x, tank.y, vhx + 4.0, hex_hsla(0x22d3ee, alpha * 0.22));
+            }
+            if tank.hit_flash > 0.01 {
+                let alpha = (tank.hit_flash * 0.90).min(0.95);
+                self.stroke_circle_quad(window, tank.x, tank.y, vhx + 9.0, 3.4, hex_hsla(0xf87171, alpha));
+                self.fill_circle_quad(window, tank.x, tank.y, vhx + 4.0, hex_hsla(0xf87171, alpha * 0.26));
+            }
+
+            // 8. Overhead Nameplate + World HP Bar
+            if tank.alive {
+                let bar_w = 64.0;
+                let bar_h = 5.5;
+                let bx = tank.x - bar_w * 0.5;
+                let by = tank.y - 52.0;
+                let ratio = clamp(tank.hp as f32 / tank.max_hp.max(1) as f32, 0.0, 1.0);
+
+                window.paint_quad(fill(
+                    self.rect_bounds(bx - 1.5, by - 1.5, bar_w + 3.0, bar_h + 3.0),
+                    hex_hsla(0x0f172a, 0.82),
+                ));
+                if ratio > 0.0 {
+                    window.paint_quad(fill(
+                        self.rect_bounds(bx, by, bar_w * ratio, bar_h),
+                        palette.accent,
+                    ));
+                }
+
+                let name_pos = self.w2s(tank.x, by - 11.0);
+                let label: SharedString = if is_local {
+                    format!("{} · {} (SEN)", tank.name, tank.tank_model.short_label_tr()).into()
+                } else {
+                    format!("{} · {}", tank.name, tank.tank_model.short_label_tr()).into()
+                };
+                paint_centered_pill_text(
+                    window,
+                    cx,
+                    label,
+                    name_pos,
+                    (11.0 * self.zoom).clamp(8.5, 13.5),
+                    if is_local {
+                        hex_hsla(0xf8fafc, 0.96)
+                    } else {
+                        palette.accent
+                    },
+                    false,
+                );
+            }
+            return;
+        }
+
+        self.draw_tank_procedural_25d_body(window, tank, mode, show_overlay, is_local);
+
+        // 6. Overhead Nameplate + World HP Bar
+        if tank.alive {
+            let bar_w = 64.0;
+            let bar_h = 5.5;
+            let bx = tank.x - bar_w * 0.5;
+            let by = tank.y - 50.0;
+            let ratio = clamp(tank.hp as f32 / tank.max_hp.max(1) as f32, 0.0, 1.0);
+
+            window.paint_quad(fill(
+                self.rect_bounds(bx - 1.5, by - 1.5, bar_w + 3.0, bar_h + 3.0),
+                hex_hsla(0x0f172a, 0.82),
+            ));
+            if ratio > 0.0 {
+                window.paint_quad(fill(
+                    self.rect_bounds(bx, by, bar_w * ratio, bar_h),
+                    palette.accent,
+                ));
+            }
+
+            let name_pos = self.w2s(tank.x, by - 11.0);
+            let label: SharedString = if is_local {
+                format!("{} · {} (SEN)", tank.name, tank.tank_model.short_label_tr()).into()
+            } else {
+                format!("{} · {}", tank.name, tank.tank_model.short_label_tr()).into()
+            };
+            paint_centered_pill_text(
+                window,
+                cx,
+                label,
+                name_pos,
+                (11.0 * self.zoom).clamp(8.5, 13.5),
+                if is_local {
+                    hex_hsla(0xf8fafc, 0.96)
+                } else {
+                    palette.accent
+                },
+                false,
+            );
+        }
+    }
+
+    fn draw_tank_procedural_25d_body(
+        &self,
+        window: &mut Window,
+        tank: &TankSnapshot,
+        mode: GameMode,
+        show_overlay: bool,
+        is_local: bool,
+    ) {
+        let spec = tank.tank_model.spec();
+        let hx = spec.half_length;
+        let hy = spec.half_width;
+        let barrel_len = if tank.tank_model == TankModelId::DeWiesel1a2Tow {
+            34.0
+        } else {
+            spec.barrel_length
+        };
         let realistic_paint = mode != GameMode::TwoVsTwo && tank.alive;
         let palette = if mode == GameMode::TwoVsTwo {
             tank_palette(tank.team, tank.alive)
@@ -1908,21 +2529,26 @@ impl Canvas25D {
         let tc = tank.turret_angle.cos();
         let ts = tank.turret_angle.sin();
 
-        // Authentic real-world top-down hull proportions (collision OBB stays identical & fair)
         let style = tank.tank_model.visual_style();
-        let (vhx, vhy) = match style {
-            TankVisualStyle::M48Patton | TankVisualStyle::M60Patton => (hx + 0.5, hy + 0.5),
-            TankVisualStyle::M60TmSabra => (hx + 1.5, hy + 1.0),
-            TankVisualStyle::Abrams => (hx + 3.0, hy + 2.2),
-            TankVisualStyle::SovietEarly | TankVisualStyle::T72Series => (hx - 2.5, hy - 1.0),
-            TankVisualStyle::T80U => (hx - 1.8, hy - 0.5),
-            TankVisualStyle::T90MProryv => (hx - 1.5, hy + 0.5),
-            TankVisualStyle::Leopard1 => (hx + 2.0, hy - 1.0),
-            TankVisualStyle::Leopard2A4 | TankVisualStyle::Leopard2Arrow => (hx + 3.2, hy + 1.6),
-            TankVisualStyle::Altay => (hx + 3.4, hy + 1.8),
-            TankVisualStyle::CenturionVickers => (hx + 1.2, hy + 0.2),
-            TankVisualStyle::Chieftain => (hx + 2.5, hy + 1.2),
-            TankVisualStyle::Challenger => (hx + 3.2, hy + 2.0),
+        let (vhx, vhy) = if tank.tank_model == TankModelId::DeWiesel1a2Tow {
+            (hx - 9.0, hy - 6.5)
+        } else {
+            match style {
+                TankVisualStyle::M48Patton | TankVisualStyle::M60Patton => (hx + 0.5, hy + 0.5),
+                TankVisualStyle::M60TmSabra => (hx + 1.5, hy + 1.0),
+                TankVisualStyle::Abrams => (hx + 3.0, hy + 2.2),
+                TankVisualStyle::SovietEarly | TankVisualStyle::T72Series => (hx - 2.5, hy - 1.0),
+                TankVisualStyle::T80U => (hx - 1.8, hy - 0.5),
+                TankVisualStyle::T90MProryv => (hx - 1.5, hy + 0.5),
+                TankVisualStyle::Leopard1 => (hx + 2.0, hy - 1.0),
+                TankVisualStyle::Leopard2A4 | TankVisualStyle::Leopard2Arrow => (hx + 3.2, hy + 1.6),
+                TankVisualStyle::Altay => (hx + 3.4, hy + 1.8),
+                TankVisualStyle::CenturionVickers => (hx + 1.2, hy + 0.2),
+                TankVisualStyle::Chieftain => (hx + 2.5, hy + 1.2),
+                TankVisualStyle::Challenger => (hx + 3.2, hy + 2.0),
+                TankVisualStyle::LightIfvTracked => (hx - 3.5, hy - 2.5),
+                TankVisualStyle::LightIfvWheeled => (hx - 1.5, hy - 3.0),
+            }
         };
 
         // 1. Soft grounded contact shadow
@@ -1960,59 +2586,70 @@ impl Canvas25D {
             }
         }
 
-        // 3. Detailed Steel Tracks + Rubber Pads + Drive Sprockets & Idler Hubs
-        {
-            let mut tracks_pb = PathBuilder::fill();
-            self.push_rot_rect_to_builder(&mut tracks_pb, tank.x, tank.y, hc, hs, -vhx - 1.5, -vhy, vhx * 2.0 + 3.0, 9.2, 0.0);
-            self.push_rot_rect_to_builder(&mut tracks_pb, tank.x, tank.y, hc, hs, -vhx - 1.5, vhy - 9.2, vhx * 2.0 + 3.0, 9.2, 0.0);
-            if let Ok(path) = tracks_pb.build() {
-                window.paint_path(path, hex_hsla(0x13161b, 1.0));
+        // 3. Running Gear: Steel Tracks (MBTs / Tracked IFVs) vs True 8x8 Off-Road Tires (Wheeled IFVs)
+        if style == TankVisualStyle::LightIfvWheeled {
+            self.draw_wheeled_8x8_chassis_25d(window, tank, &palette, vhx, vhy, hc, hs);
+        } else {
+            let track_w = if tank.tank_model == TankModelId::DeWiesel1a2Tow {
+                6.2
+            } else {
+                9.2
+            };
+            {
+                let mut tracks_pb = PathBuilder::fill();
+                self.push_rot_rect_to_builder(&mut tracks_pb, tank.x, tank.y, hc, hs, -vhx - 1.5, -vhy, vhx * 2.0 + 3.0, track_w, 0.0);
+                self.push_rot_rect_to_builder(&mut tracks_pb, tank.x, tank.y, hc, hs, -vhx - 1.5, vhy - track_w, vhx * 2.0 + 3.0, track_w, 0.0);
+                if let Ok(path) = tracks_pb.build() {
+                    window.paint_path(path, hex_hsla(0x13161b, 1.0));
+                }
             }
-        }
-        {
-            let mut cleats_pb = PathBuilder::fill();
-            let mut tx = -vhx + 2.0;
-            while tx < vhx - 3.5 {
-                self.push_rot_rect_to_builder(&mut cleats_pb, tank.x, tank.y, hc, hs, tx, -vhy + 1.0, 3.6, 7.2, 0.0);
-                self.push_rot_rect_to_builder(&mut cleats_pb, tank.x, tank.y, hc, hs, tx, vhy - 8.2, 3.6, 7.2, 0.0);
-                tx += 7.5;
+            let ink = hex_hsla(0x0d1217, 0.96);
+            self.stroke_rot_rect(window, tank.x, tank.y, tank.hull_angle, -vhx - 1.5, -vhy, vhx * 2.0 + 3.0, track_w, 0.0, 1.4, ink);
+            self.stroke_rot_rect(window, tank.x, tank.y, tank.hull_angle, -vhx - 1.5, vhy - track_w, vhx * 2.0 + 3.0, track_w, 0.0, 1.4, ink);
+            {
+                let mut cleats_pb = PathBuilder::fill();
+                let mut tx = -vhx + 2.0;
+                while tx < vhx - 3.5 {
+                    self.push_rot_rect_to_builder(&mut cleats_pb, tank.x, tank.y, hc, hs, tx, -vhy + 1.0, 3.6, track_w - 2.0, 0.0);
+                    self.push_rot_rect_to_builder(&mut cleats_pb, tank.x, tank.y, hc, hs, tx, vhy - track_w + 1.0, 3.6, track_w - 2.0, 0.0);
+                    tx += 7.5;
+                }
+                if let Ok(path) = cleats_pb.build() {
+                    window.paint_path(path, hex_hsla(0x2a303a, 1.0));
+                }
             }
-            if let Ok(path) = cleats_pb.build() {
-                window.paint_path(path, hex_hsla(0x2a303a, 1.0));
+            {
+                let mut hub_pb = PathBuilder::fill();
+                for &ex in &[-vhx - 1.5, vhx - 2.5] {
+                    self.push_rot_rect_to_builder(&mut hub_pb, tank.x, tank.y, hc, hs, ex, -vhy + 1.2, 4.0, track_w - 2.4, 0.0);
+                    self.push_rot_rect_to_builder(&mut hub_pb, tank.x, tank.y, hc, hs, ex, vhy - track_w + 1.2, 4.0, track_w - 2.4, 0.0);
+                }
+                if let Ok(path) = hub_pb.build() {
+                    window.paint_path(path, hex_hsla(0x4b5563, 0.96));
+                }
             }
-        }
-        {
-            let mut hub_pb = PathBuilder::fill();
-            for &ex in &[-vhx - 1.5, vhx - 2.5] {
-                self.push_rot_rect_to_builder(&mut hub_pb, tank.x, tank.y, hc, hs, ex, -vhy + 1.2, 4.0, 6.8, 0.0);
-                self.push_rot_rect_to_builder(&mut hub_pb, tank.x, tank.y, hc, hs, ex, vhy - 8.0, 4.0, 6.8, 0.0);
-            }
-            if let Ok(path) = hub_pb.build() {
-                window.paint_path(path, hex_hsla(0x4b5563, 0.96));
-            }
+
+            // Lower armored hull tub
+            self.fill_rot_rect(
+                window, tank.x, tank.y, tank.hull_angle,
+                -vhx + 2.0, -vhy + 5.0, vhx * 2.0 - 4.0, vhy * 2.0 - 10.0,
+                0.0, palette.hull_dark,
+            );
         }
 
-        // Lower armored hull tub
-        self.fill_rot_rect(
-            window, tank.x, tank.y, tank.hull_angle,
-            -vhx + 2.0, -vhy + 5.0, vhx * 2.0 - 4.0, vhy * 2.0 - 10.0,
-            0.0, palette.hull_dark,
-        );
-
-        // 4. Authentic Real-World Upper Hull Deck + Camo Patches + Engine Decks (15 MBT families)
+        // 4. Authentic Real-World Upper Hull Deck + Camo + Inked 2.5D Details (all 40 vehicles!)
         let hull_lift = -5.0;
-        self.draw_tank_hull_25d(
-            window,
-            tank,
-            style,
-            &palette,
-            realistic_paint,
-            vhx,
-            vhy,
-            hc,
-            hs,
-            hull_lift,
-        );
+        match tank.tank_model.nation() {
+            Nation::Turkey | Nation::Russia => {
+                self.draw_hull_tr_ru(window, tank, &palette, realistic_paint, vhx, vhy, hc, hs, hull_lift);
+            }
+            Nation::Usa | Nation::Germany => {
+                self.draw_hull_us_de(window, tank, &palette, realistic_paint, vhx, vhy, hc, hs, hull_lift);
+            }
+            Nation::Uk => {
+                self.draw_hull_uk(window, tank, &palette, realistic_paint, vhx, vhy, hc, hs, hull_lift);
+            }
+        }
         // Nitro exhaust flame jet behind hull when active!
         if tank.alive && tank.nitro_timer > 0.01 {
             self.fill_rot_rect(
@@ -2126,7 +2763,9 @@ impl Canvas25D {
             TankVisualStyle::Leopard1 | TankVisualStyle::CenturionVickers => 3.7,
             TankVisualStyle::M48Patton | TankVisualStyle::M60Patton => 4.0,
             TankVisualStyle::M60TmSabra | TankVisualStyle::Abrams | TankVisualStyle::Leopard2A4 | TankVisualStyle::Leopard2Arrow | TankVisualStyle::Altay => 4.3,
+            TankVisualStyle::LightIfvTracked | TankVisualStyle::LightIfvWheeled => 2.4,
         };
+        let ink = hex_hsla(0x0d1217, 0.96);
         // Armored gun mantlet shield
         self.fill_rot_rect(
             window, tank.x, tank.y, tank.turret_angle,
@@ -2136,7 +2775,7 @@ impl Canvas25D {
         self.stroke_rot_rect(
             window, tank.x, tank.y, tank.turret_angle,
             13.0 - recoil_dist * 0.25, -(barrel_half_w + 3.4), 9.0, (barrel_half_w + 3.4) * 2.0,
-            turret_lift, 1.2, hex_hsla(0x0f172a, 0.85),
+            turret_lift, 1.5, ink,
         );
         self.fill_rot_rect(
             window, tank.x, tank.y, tank.turret_angle,
@@ -2146,7 +2785,12 @@ impl Canvas25D {
         self.fill_rot_rect(
             window, tank.x, tank.y, tank.turret_angle,
             12.0 - recoil_dist, -barrel_half_w * 0.54, barrel_len - 14.0, barrel_half_w * 1.08,
-            turret_lift, palette.hull_top.opacity(0.62),
+            turret_lift, palette.hull_top.opacity(0.68),
+        );
+        self.stroke_rot_rect(
+            window, tank.x, tank.y, tank.turret_angle,
+            10.0 - recoil_dist, -barrel_half_w, barrel_len - 10.0, barrel_half_w * 2.0,
+            turret_lift, 1.4, ink,
         );
         {
             let mut band_pb = PathBuilder::stroke(px((1.3 * self.zoom).max(0.8)));
@@ -2157,71 +2801,37 @@ impl Canvas25D {
                 }
             }
             if let Ok(path) = band_pb.build() {
-                window.paint_path(path, hex_hsla(0x0f172a, 0.72));
+                window.paint_path(path, ink);
             }
         }
-        // Bore evacuator (fume extractor)
-        let (evac_x, evac_len, evac_w) = match style {
-            TankVisualStyle::SovietEarly | TankVisualStyle::T72Series | TankVisualStyle::T80U | TankVisualStyle::T90MProryv => (29.0, 11.5, 10.8),
-            TankVisualStyle::Chieftain | TankVisualStyle::Challenger => (26.0, 12.8, 12.0),
-            TankVisualStyle::Leopard1 | TankVisualStyle::CenturionVickers => (24.5, 10.5, 9.6),
-            TankVisualStyle::Leopard2Arrow | TankVisualStyle::Altay => (28.5, 11.8, 11.2),
-            _ => (25.5, 11.2, 10.8),
-        };
-        self.fill_rot_rect(window, tank.x, tank.y, tank.turret_angle, evac_x - recoil_dist, -evac_w * 0.5, evac_len, evac_w, turret_lift, palette.hull_dark);
-        self.stroke_rot_rect(window, tank.x, tank.y, tank.turret_angle, evac_x - recoil_dist, -evac_w * 0.5, evac_len, evac_w, turret_lift, 1.2, hex_hsla(0x0f172a, 0.85));
-        // Muzzle reference sensor + tip
-        self.fill_rot_rect(window, tank.x, tank.y, tank.turret_angle, barrel_len - 6.0 - recoil_dist, -barrel_half_w - 0.7, 7.0, barrel_half_w * 2.0 + 1.4, turret_lift, hex_hsla(0x0f172a, 1.0));
-
-        // Authentic Turrets per visual archetype (15 MBT families)
-        self.draw_tank_turret_25d(
-            window,
-            tank,
-            style,
-            &palette,
-            realistic_paint,
-            tc,
-            ts,
-            turret_lift,
-        );
-        // 6. Overhead Nameplate + World HP Bar
-        if tank.alive {
-            let bar_w = 64.0;
-            let bar_h = 5.5;
-            let bx = tank.x - bar_w * 0.5;
-            let by = tank.y - 50.0;
-            let ratio = clamp(tank.hp as f32 / tank.max_hp.max(1) as f32, 0.0, 1.0);
-
-            window.paint_quad(fill(
-                self.rect_bounds(bx - 1.5, by - 1.5, bar_w + 3.0, bar_h + 3.0),
-                hex_hsla(0x0f172a, 0.82),
-            ));
-            if ratio > 0.0 {
-                window.paint_quad(fill(
-                    self.rect_bounds(bx, by, bar_w * ratio, bar_h),
-                    palette.accent,
-                ));
-            }
-
-            let name_pos = self.w2s(tank.x, by - 11.0);
-            let label: SharedString = if is_local {
-                format!("{} · {} (SEN)", tank.name, tank.tank_model.short_label_tr()).into()
-            } else {
-                format!("{} · {}", tank.name, tank.tank_model.short_label_tr()).into()
+        // Bore evacuator (fume extractor) — skipped on wheeled 8x8 IFV autocannons and Wiesel
+        if style != TankVisualStyle::LightIfvWheeled && tank.tank_model != TankModelId::DeWiesel1a2Tow {
+            let (evac_x, evac_len, evac_w) = match style {
+                TankVisualStyle::SovietEarly | TankVisualStyle::T72Series | TankVisualStyle::T80U | TankVisualStyle::T90MProryv => (29.0, 11.5, 10.8),
+                TankVisualStyle::Chieftain | TankVisualStyle::Challenger => (26.0, 12.8, 12.0),
+                TankVisualStyle::Leopard1 | TankVisualStyle::CenturionVickers => (24.5, 10.5, 9.6),
+                TankVisualStyle::Leopard2Arrow | TankVisualStyle::Altay => (28.5, 11.8, 11.2),
+                TankVisualStyle::LightIfvTracked => (20.0, 6.5, 6.0),
+                _ => (25.5, 11.2, 10.8),
             };
-            paint_centered_pill_text(
-                window,
-                cx,
-                label,
-                name_pos,
-                (11.0 * self.zoom).clamp(8.5, 13.5),
-                if is_local {
-                    hex_hsla(0xf8fafc, 0.96)
-                } else {
-                    palette.accent
-                },
-                false,
-            );
+            self.fill_rot_rect(window, tank.x, tank.y, tank.turret_angle, evac_x - recoil_dist, -evac_w * 0.5, evac_len, evac_w, turret_lift, palette.hull_dark);
+            self.stroke_rot_rect(window, tank.x, tank.y, tank.turret_angle, evac_x - recoil_dist, -evac_w * 0.5, evac_len, evac_w, turret_lift, 1.5, ink);
+        }
+        // Muzzle reference sensor / perforated autocannon brake + tip
+        self.fill_rot_rect(window, tank.x, tank.y, tank.turret_angle, barrel_len - 6.0 - recoil_dist, -barrel_half_w - 0.7, 7.0, barrel_half_w * 2.0 + 1.4, turret_lift, hex_hsla(0x11161d, 1.0));
+        self.stroke_rot_rect(window, tank.x, tank.y, tank.turret_angle, barrel_len - 6.0 - recoil_dist, -barrel_half_w - 0.7, 7.0, barrel_half_w * 2.0 + 1.4, turret_lift, 1.3, ink);
+
+        // Authentic Turrets per nation (all 40 vehicles!)
+        match tank.tank_model.nation() {
+            Nation::Turkey | Nation::Russia => {
+                self.draw_turret_tr_ru(window, tank, &palette, realistic_paint, tc, ts, turret_lift);
+            }
+            Nation::Usa | Nation::Germany => {
+                self.draw_turret_us_de(window, tank, &palette, realistic_paint, tc, ts, turret_lift);
+            }
+            Nation::Uk => {
+                self.draw_turret_uk(window, tank, &palette, realistic_paint, tc, ts, turret_lift);
+            }
         }
     }
 
@@ -2312,6 +2922,114 @@ impl Canvas25D {
         // 4. Hot glowing tracer igniter dot at rear base of dart
         self.fill_circle_quad(window, tail_start_x, tail_start_y, 2.6, core_col);
         self.fill_circle_quad(window, tail_start_x, tail_start_y, 1.4, hex_hsla(0xffffff, 1.0));
+    }
+
+    fn draw_atgm(
+        &self,
+        window: &mut Window,
+        atgm: &AtgmSnapshot,
+        tanks: &[TankSnapshot],
+        time: f32,
+    ) {
+        let angle = atgm.angle;
+        let c = angle.cos();
+        let s = angle.sin();
+
+        // 1. Guidance link visualization while guided == true
+        if atgm.guided {
+            if let Some(owner) = tanks.iter().find(|t| t.id == atgm.owner_id && t.alive) {
+                match atgm.guidance {
+                    GuidanceKind::WireGuided => {
+                        // Thin translucent control wire from launcher tank to missile tail
+                        let tail_x = atgm.x - c * 14.0;
+                        let tail_y = atgm.y - s * 14.0;
+                        self.stroke_line(
+                            window,
+                            self.w2s(owner.x, owner.y - 10.0),
+                            self.w2s(tail_x, tail_y),
+                            1.15,
+                            hex_hsla(0xe2e8f0, 0.36),
+                        );
+                    }
+                    GuidanceKind::LaserGuided => {
+                        // Very thin laser designator beam from tank toward player's aim point
+                        self.stroke_line(
+                            window,
+                            self.w2s(owner.x, owner.y - 10.0),
+                            self.w2s(atgm.aim_x, atgm.aim_y),
+                            1.05,
+                            hex_hsla(0xef4444, 0.34),
+                        );
+                        self.fill_circle_quad(
+                            window,
+                            atgm.aim_x,
+                            atgm.aim_y,
+                            3.2,
+                            hex_hsla(0xef4444, 0.65),
+                        );
+                    }
+                }
+            }
+        }
+
+        if !self.is_visible_point(atgm.x, atgm.y, 120.0) {
+            return;
+        }
+
+        // 2. Thin trailing smoke puffs behind rocket motor
+        let flicker = 0.8 + 0.25 * (time * 38.0 + atgm.id as f32).sin();
+        for i in 1..=5 {
+            let dist = 16.0 + i as f32 * 10.5;
+            let sx = atgm.x - c * dist;
+            let sy = atgm.y - s * dist;
+            let r = 2.6 + i as f32 * 1.4;
+            let alpha = (0.34 - i as f32 * 0.055).max(0.05);
+            self.fill_circle_quad(window, sx, sy, r, hex_hsla(0xcbd5e1, alpha));
+        }
+
+        // 3. Bright orange/white rocket exhaust flame
+        let tail_x = atgm.x - c * 11.0;
+        let tail_y = atgm.y - s * 11.0;
+        let flame_len = 16.0 * flicker;
+        self.stroke_line(
+            window,
+            self.w2s(tail_x - c * flame_len, tail_y - s * flame_len),
+            self.w2s(tail_x, tail_y),
+            6.0,
+            hex_hsla(0xf97316, 0.62),
+        );
+        self.stroke_line(
+            window,
+            self.w2s(tail_x - c * (flame_len * 0.65), tail_y - s * (flame_len * 0.65)),
+            self.w2s(tail_x, tail_y),
+            3.2,
+            hex_hsla(0xfef08a, 0.96),
+        );
+        self.fill_circle_quad(window, tail_x, tail_y, 3.2 * flicker, hex_hsla(0xffffff, 0.95));
+
+        // 4. Swept missile cruciform fins + sleek warhead body
+        let fins = [
+            self.w2s_rot(atgm.x, atgm.y, angle, -4.0, 0.0, 0.0),
+            self.w2s_rot(atgm.x, atgm.y, angle, -12.5, -5.8, 0.0),
+            self.w2s_rot(atgm.x, atgm.y, angle, -10.0, 0.0, 0.0),
+            self.w2s_rot(atgm.x, atgm.y, angle, -12.5, 5.8, 0.0),
+        ];
+        self.fill_poly(window, &fins, hex_hsla(0x94a3b8, 0.95));
+
+        let body = [
+            self.w2s_rot(atgm.x, atgm.y, angle, 9.0, 0.0, 0.0),
+            self.w2s_rot(atgm.x, atgm.y, angle, 3.5, -2.5, 0.0),
+            self.w2s_rot(atgm.x, atgm.y, angle, -11.0, -2.3, 0.0),
+            self.w2s_rot(atgm.x, atgm.y, angle, -11.0, 2.3, 0.0),
+            self.w2s_rot(atgm.x, atgm.y, angle, 3.5, 2.5, 0.0),
+        ];
+        let warhead_col = if atgm.guided {
+            hex_hsla(0xf59e0b, 1.0)
+        } else {
+            hex_hsla(0x94a3b8, 1.0)
+        };
+        self.fill_poly(window, &body, warhead_col);
+        self.stroke_poly(window, &body, 1.0, hex_hsla(0x0f172a, 0.85));
     }
 
     fn draw_supply_drop(
@@ -2715,89 +3433,81 @@ pub fn team_accent_color(team: Team) -> Hsla {
     }
 }
 
-/// Authentic real-world military paint schemes per tank/nation used in 1v1 and Free-For-All,
+/// Authentic real-world military paint schemes per tank matching the 40-vehicle reference sheet,
 /// while keeping crisp team/player accent colors for HP bars, chevrons, and tactical readability.
 pub fn realistic_tank_palette(model: TankModel, team: Team, alive: bool) -> TankPalette {
     if !alive {
         return tank_palette(team, false);
     }
     let accent = team_accent_color(team);
-    // Authentic modern desert / special liveries for iconic modern MBTs
-    match model {
-        // US Army CARC Desert Tan (686A) on M1A1 SA & M1A2 SEPv3 Abrams
-        TankModel::UsM1A1Sa | TankModel::UsM1A2Sepv3 => {
-            return TankPalette {
-                hull_dark: hex_hsla(0x7c6a4a, 1.0),
-                hull_main: hex_hsla(0xb09970, 1.0),
-                hull_top: hex_hsla(0xd1bc92, 1.0),
-                turret: hex_hsla(0xbfa87e, 1.0),
-                accent,
-            };
-        }
-        // Modern Russian Army Dark Olive on T-72B3M & T-90M Proryv
-        TankModel::RuT72B3M | TankModel::RuT90MProryv => {
-            return TankPalette {
-                hull_dark: hex_hsla(0x1f2b1e, 1.0),
-                hull_main: hex_hsla(0x31422e, 1.0),
-                hull_top: hex_hsla(0x455c40, 1.0),
-                turret: hex_hsla(0x384b34, 1.0),
-                accent,
-            };
-        }
-        // British Desert/Sand Khaki on Challenger 2 & Challenger 3
-        TankModel::UkChallenger2 | TankModel::UkChallenger3 => {
-            return TankPalette {
-                hull_dark: hex_hsla(0x6c5e42, 1.0),
-                hull_main: hex_hsla(0x9a8762, 1.0),
-                hull_top: hex_hsla(0xbaa67d, 1.0),
-                turret: hex_hsla(0xa7936c, 1.0),
-                accent,
-            };
-        }
-        _ => {}
-    }
+    let p = |dark: u32, main: u32, top: u32, turret: u32| TankPalette {
+        hull_dark: hex_hsla(dark, 1.0),
+        hull_main: hex_hsla(main, 1.0),
+        hull_top: hex_hsla(top, 1.0),
+        turret: hex_hsla(turret, 1.0),
+        accent,
+    };
 
-    match model.nation() {
-        // Turkish Land Forces (TSK) Anatolian Olive-Khaki
-        Nation::Turkey => TankPalette {
-            hull_dark: hex_hsla(0x323b26, 1.0),
-            hull_main: hex_hsla(0x4c5838, 1.0),
-            hull_top: hex_hsla(0x66744c, 1.0),
-            turret: hex_hsla(0x55623f, 1.0),
-            accent,
-        },
-        // Soviet / Russian 4BO Protective Green
-        Nation::Russia => TankPalette {
-            hull_dark: hex_hsla(0x243321, 1.0),
-            hull_main: hex_hsla(0x384e32, 1.0),
-            hull_top: hex_hsla(0x4d6845, 1.0),
-            turret: hex_hsla(0x405739, 1.0),
-            accent,
-        },
-        // US Army Olive Drab / NATO Green
-        Nation::Usa => TankPalette {
-            hull_dark: hex_hsla(0x3a4028, 1.0),
-            hull_main: hex_hsla(0x555e3c, 1.0),
-            hull_top: hex_hsla(0x6f7a50, 1.0),
-            turret: hex_hsla(0x5d6742, 1.0),
-            accent,
-        },
-        // Bundeswehr NATO Gelboliv / Slate-Olive
-        Nation::Germany => TankPalette {
-            hull_dark: hex_hsla(0x2d332c, 1.0),
-            hull_main: hex_hsla(0x464f44, 1.0),
-            hull_top: hex_hsla(0x5e695b, 1.0),
-            turret: hex_hsla(0x4e584c, 1.0),
-            accent,
-        },
-        // British BAOR Khaki / Bronze Green
-        Nation::Uk => TankPalette {
-            hull_dark: hex_hsla(0x3a3625, 1.0),
-            hull_main: hex_hsla(0x575138, 1.0),
-            hull_top: hex_hsla(0x726b4c, 1.0),
-            turret: hex_hsla(0x605a3f, 1.0),
-            accent,
-        },
+    match model {
+        // ================= TURKEY (TR) =================
+        TankModel::TrM48A5T2 | TankModel::TrM60A3Tts | TankModel::TrM60Tm => {
+            p(0x3f462c, 0x5d6442, 0x7b8459, 0x676f4a)
+        }
+        TankModel::TrLeopard1A3 | TankModel::TrLeopard2A4 => {
+            p(0x2f3a27, 0x4b593f, 0x677958, 0x546347)
+        }
+        TankModel::TrAcv15Aic | TankModel::TrParsIv8x8 => {
+            p(0x555337, 0x7a7752, 0x9b976b, 0x85825a)
+        }
+        TankModel::TrAltay => p(0x4a4930, 0x6c6b49, 0x8d8b63, 0x777551),
+
+        // ================= RUSSIA (RU) =================
+        TankModel::RuT55Am | TankModel::RuT72Ab | TankModel::RuT62M => {
+            p(0x313e25, 0x4c5d3a, 0x677d50, 0x556842)
+        }
+        TankModel::RuBmp2m | TankModel::RuT72B3M | TankModel::RuBtr90 | TankModel::RuT90MProryv => {
+            p(0x293724, 0x43573b, 0x5d7553, 0x4c6243)
+        }
+        TankModel::RuT80U => p(0x343f28, 0x526140, 0x6f8159, 0x5c6c48),
+
+        // ================= USA (US) ====================
+        TankModel::UsM48A5Patton | TankModel::UsM60A3Tts | TankModel::UsM60A1Aos => {
+            p(0x3b4228, 0x59623e, 0x778255, 0x636c46)
+        }
+        // Iconic CARC Desert Sand Tan (Bradley + Abrams family!)
+        TankModel::UsM3a3Bradley
+        | TankModel::UsM1A1Sa
+        | TankModel::UsM1A1Abrams
+        | TankModel::UsM1A2Sepv3 => p(0x8a7550, 0xc4ab7d, 0xe0cb9f, 0xd1b88a),
+        // US Forest Olive on Stryker M1134
+        TankModel::UsStrykerM1134 => p(0x2e3b26, 0x495b3d, 0x647a55, 0x526645),
+
+        // ================= GERMANY (DE) ================
+        // Dark Tactical Slate-Charcoal NATO Grey-Green on Leopard 2A5
+        TankModel::DeLeopard2A5 => p(0x2c3338, 0x485158, 0x647078, 0x525c64),
+        TankModel::DeLeopard1A1
+        | TankModel::DeLeopard1A5
+        | TankModel::DeLeopard1A3
+        | TankModel::DeMarder1a3
+        | TankModel::DeLeopard2A4
+        | TankModel::DeWiesel1a2Tow
+        | TankModel::DeLeopard2A7Plus => p(0x353e2f, 0x525e49, 0x6f7e63, 0x5c6952),
+
+        // ================= UK ==========================
+        TankModel::UkCenturionMk10 => p(0x49492e, 0x6b6a46, 0x89885e, 0x76754f),
+        TankModel::UkChieftainMk10 | TankModel::UkVickersMbtMk3 => {
+            p(0x39422d, 0x586447, 0x74835f, 0x616e4f)
+        }
+        // Desert Sand Tan on FV510 Warrior & Challenger 1 (Op Granby)
+        TankModel::UkFv510Warrior | TankModel::UkChallenger1 => {
+            p(0x88734e, 0xc0a77a, 0xdcc69b, 0xcdb487)
+        }
+        // Olive-Tan on Challenger 2
+        TankModel::UkChallenger2 => p(0x564f33, 0x7e754e, 0x9d9367, 0x8a8057),
+        // Modern Matte Olive-Sage on Ajax
+        TankModel::UkAjax => p(0x434e3c, 0x64725a, 0x829176, 0x6f7e64),
+        // Dark Tactical Slate-Grey on Challenger 3
+        TankModel::UkChallenger3 => p(0x2d333b, 0x4a525c, 0x67717e, 0x545d68),
     }
 }
 

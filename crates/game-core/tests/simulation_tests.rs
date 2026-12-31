@@ -648,3 +648,155 @@ fn all_arena_spawns_clear_of_obstacles_and_deterministic_bot_ai() {
         }
     }
 }
+
+#[test]
+fn atgm_never_ricochets_at_steep_angle_and_hits_harder_than_sabots() {
+    // Verify all 10 Light/IFV ATGM damage values out-damage top-tier MBT sabots (360 max)
+    let ifv_models = [
+        TankModelId::TrAcv15Aic,
+        TankModelId::TrParsIv8x8,
+        TankModelId::RuBmp2m,
+        TankModelId::RuBtr90,
+        TankModelId::UsM3a3Bradley,
+        TankModelId::UsStrykerM1134,
+        TankModelId::DeMarder1a3,
+        TankModelId::DeWiesel1a2Tow,
+        TankModelId::UkFv510Warrior,
+        TankModelId::UkAjax,
+    ];
+    let max_mbt_sabot = TankModelId::RuT90MProryv.spec().damage; // 360
+    let wiesel_dmg = TankModelId::DeWiesel1a2Tow.spec().atgm.unwrap().damage;
+    for model in ifv_models {
+        let atgm = model.spec().atgm.expect("IFV must have AtgmSpec");
+        assert!(
+            atgm.damage > 380 && atgm.damage > max_mbt_sabot,
+            "{:?} ATGM dmg {} should exceed 380 and max MBT sabot {}",
+            model,
+            atgm.damage,
+            max_mbt_sabot
+        );
+        assert!(
+            atgm.damage <= wiesel_dmg,
+            "Wiesel TOW ({}) should remain highest ATGM damage, {:?} had {}",
+            wiesel_dmg,
+            model,
+            atgm.damage
+        );
+    }
+
+    // Live simulation test: Bradley fires ATGM into a 75-deg steeply angled Tier 6 Altay
+    let config = RoomConfig::for_mode(GameMode::OneVsOne);
+    let participants = vec![
+        ParticipantSpec {
+            id: "ifv".to_string(),
+            name: "Bradley".to_string(),
+            team: Team::Blue,
+            tank_model: TankModelId::UsM3a3Bradley,
+            is_bot: false,
+            difficulty: None,
+        },
+        ParticipantSpec {
+            id: "mbt".to_string(),
+            name: "Altay".to_string(),
+            team: Team::Red,
+            tank_model: TankModelId::TrAltay,
+            is_bot: false,
+            difficulty: None,
+        },
+    ];
+
+    let mut sim = GameSimulation::new(config, &participants, 1);
+    {
+        let s = sim.tank_by_id_mut("ifv").unwrap();
+        s.x = 200.0;
+        s.y = 520.0;
+        s.hull_angle = 0.0;
+        s.turret_angle = 0.0;
+        s.atgm_cooldown = 0.0;
+    }
+    {
+        let t = sim.tank_by_id_mut("mbt").unwrap();
+        t.x = 460.0;
+        t.y = 560.0;
+        // ATGM launches from pod at (226, 532) straight East (+X).
+        // With hull_angle = -15 deg, ray hits the -Y side plate at a 75-deg grazing angle!
+        t.hull_angle = deg_to_rad(-15.0);
+        t.turret_angle = PI;
+    }
+
+    let mut fire_inputs = HashMap::new();
+    fire_inputs.insert(
+        "ifv".to_string(),
+        PlayerInput {
+            aim_x: 1200.0,
+            aim_y: 532.0,
+            fire_atgm: true,
+            ..Default::default()
+        },
+    );
+    let mut guide_inputs = HashMap::new();
+    guide_inputs.insert(
+        "ifv".to_string(),
+        PlayerInput {
+            aim_x: 1200.0,
+            aim_y: 532.0,
+            ..Default::default()
+        },
+    );
+
+    let mut saw_pen = false;
+    let mut saw_ricochet = false;
+    let mut recorded_angle = 0;
+    let mut recorded_damage = 0;
+
+    for step_idx in 0..70 {
+        let step_inputs = if step_idx == 0 {
+            &fire_inputs
+        } else {
+            &guide_inputs
+        };
+        for ev in sim.step(step_inputs, FIXED_DT) {
+            match ev {
+                CombatEvent::Penetration {
+                    target_id,
+                    damage,
+                    impact_angle_deg,
+                    ..
+                } if target_id == "mbt" => {
+                    saw_pen = true;
+                    recorded_angle = impact_angle_deg;
+                    recorded_damage = damage;
+                }
+                CombatEvent::Ricochet { target_id, .. } if target_id == "mbt" => {
+                    saw_ricochet = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    assert!(!saw_ricochet, "ATGM must NEVER ricochet off steeply angled armor");
+    assert!(saw_pen, "ATGM should penetrate steeply angled tank");
+    assert!(
+        recorded_angle >= 70,
+        "Expected steep impact angle >= 70 deg, got {}",
+        recorded_angle
+    );
+    assert!(
+        recorded_damage > 380,
+        "Expected ATGM damage > 380, got {}",
+        recorded_damage
+    );
+    assert_eq!(
+        recorded_damage,
+        TankModelId::UsM3a3Bradley.spec().atgm.unwrap().damage
+    );
+    assert_eq!(
+        sim.tank_by_id("mbt").unwrap().hp,
+        TankModelId::TrAltay.spec().max_hp - recorded_damage
+    );
+    assert_eq!(
+        sim.tank_by_id("mbt").unwrap().stats.ricochets_deflected,
+        0
+    );
+}

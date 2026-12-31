@@ -7,14 +7,14 @@ use crate::ballistics::{
 use crate::bot::{compute_bot_input, BotBrain};
 use crate::config::{arena_for, ArenaConfig, SpawnPoint, SHELL_SPEC, TANK_SPEC};
 use crate::math::{
-    clamp, move_angle_towards, normalize_angle, resolve_obb_vs_aabb, resolve_obb_vs_obb,
-    segment_vs_aabb, segment_vs_obb,
+    angle_diff, clamp, deg_to_rad, has_line_of_sight, move_angle_towards, normalize_angle,
+    rad_to_deg, resolve_obb_vs_aabb, resolve_obb_vs_obb, segment_vs_aabb, segment_vs_obb,
 };
 use crate::protocol::{
-    ActiveItemKind, CombatEvent, Difficulty, DropItemKind, GameMode, LeaderboardEntry, MatchPhase,
-    MineSnapshot, PlayerInput, RoomConfig, RoundSummary, Scoreboard, ShellSnapshot,
-    SpecialShellKind, SupplyDropSnapshot, TankModel, TankSnapshot, TankStats, Team, Winner,
-    WorldSnapshot,
+    ActiveItemKind, AtgmSnapshot, CombatEvent, Difficulty, DropItemKind, GameMode, GuidanceKind,
+    LeaderboardEntry, MatchPhase, MineSnapshot, PlayerInput, RoomConfig, RoundSummary, Scoreboard,
+    ShellSnapshot, SpecialShellKind, SupplyDropSnapshot, TankModel, TankSnapshot, TankStats, Team,
+    Winner, WorldSnapshot,
 };
 
 #[derive(Debug, Clone)]
@@ -46,6 +46,7 @@ pub struct TankState {
     pub max_hp: i32,
     pub alive: bool,
     pub reload_timer: f32,
+    pub atgm_cooldown: f32,
     pub recoil: f32,
     pub hit_flash: f32,
     pub ricochet_flash: f32,
@@ -78,6 +79,7 @@ impl TankState {
             max_hp: model_spec.max_hp,
             alive: true,
             reload_timer: 0.4,
+            atgm_cooldown: 1.0,
             recoil: 0.0,
             hit_flash: 0.0,
             ricochet_flash: 0.0,
@@ -112,6 +114,7 @@ impl TankState {
             max_hp: self.max_hp,
             alive: self.alive,
             reload_timer: self.reload_timer,
+            atgm_cooldown: self.atgm_cooldown,
             recoil: self.recoil,
             hit_flash: self.hit_flash,
             ricochet_flash: self.ricochet_flash,
@@ -210,6 +213,44 @@ impl MineState {
 }
 
 #[derive(Debug, Clone)]
+pub struct AtgmState {
+    pub id: u64,
+    pub owner_id: String,
+    pub owner_team: Team,
+    pub x: f32,
+    pub y: f32,
+    pub angle: f32,
+    pub speed: f32,
+    pub turn_rate_rad: f32,
+    pub max_wire_angle_deg: f32,
+    pub guidance: GuidanceKind,
+    pub guided: bool,
+    pub aim_x: f32,
+    pub aim_y: f32,
+    pub penetration: f32,
+    pub damage: i32,
+    pub age: f32,
+    pub alive: bool,
+}
+
+impl AtgmState {
+    pub fn to_snapshot(&self) -> AtgmSnapshot {
+        AtgmSnapshot {
+            id: self.id,
+            owner_id: self.owner_id.clone(),
+            owner_team: self.owner_team,
+            x: self.x,
+            y: self.y,
+            angle: self.angle,
+            guidance: self.guidance,
+            guided: self.guided,
+            aim_x: self.aim_x,
+            aim_y: self.aim_y,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct GameSimulation {
     config: RoomConfig,
     arena: ArenaConfig,
@@ -223,9 +264,11 @@ pub struct GameSimulation {
     shells: Vec<ShellState>,
     drops: Vec<SupplyDropState>,
     mines: Vec<MineState>,
+    atgms: Vec<AtgmState>,
     next_shell_id: u64,
     next_drop_id: u64,
     next_mine_id: u64,
+    next_atgm_id: u64,
     drop_timer: f32,
     drop_rng: u64,
     blue_score: u32,
@@ -267,9 +310,11 @@ impl GameSimulation {
             shells: Vec::new(),
             drops: Vec::new(),
             mines: Vec::new(),
+            atgms: Vec::new(),
             next_shell_id: 1,
             next_drop_id: 1,
             next_mine_id: 1,
+            next_atgm_id: 1,
             drop_timer: drop_interval,
             drop_rng: seed.max(1),
             blue_score,
@@ -290,6 +335,7 @@ impl GameSimulation {
         self.shells.clear();
         self.drops.clear();
         self.mines.clear();
+        self.atgms.clear();
         self.drop_timer = (self.config.drop_interval_secs.clamp(5, 180)) as f32;
         let (tanks, bot_brains) = build_tanks_and_brains(&self.arena, participants);
         self.tanks = tanks;
@@ -436,12 +482,14 @@ impl GameSimulation {
             scoreboard: self.build_scoreboard(),
             drops: self.drops.iter().map(SupplyDropState::to_snapshot).collect(),
             mines: self.mines.iter().map(MineState::to_snapshot).collect(),
+            atgms: self.atgms.iter().map(AtgmState::to_snapshot).collect(),
             drops_enabled: self.config.drops_enabled,
             next_drop_timer: if self.config.drops_enabled {
                 self.drop_timer.max(0.0)
             } else {
                 0.0
             },
+            bouncy_walls: self.config.bouncy_walls,
         }
     }
 
@@ -503,16 +551,18 @@ impl GameSimulation {
 
             let mut spawned_shells = Vec::new();
             let mut spawned_mines = Vec::new();
+            let mut spawned_atgms = Vec::new();
             for (idx, (inp, ai_label)) in resolved_inputs.into_iter().enumerate() {
                 if let Some(label) = ai_label {
                     self.tanks[idx].ai_state_label = label;
                 }
-                let (shells_fired, mine_opt) = step_tank(
+                let (shells_fired, mine_opt, atgm_opt) = step_tank(
                     &mut self.tanks[idx],
                     inp,
                     &self.arena,
                     &mut self.next_shell_id,
                     &mut self.next_mine_id,
+                    &mut self.next_atgm_id,
                     dt,
                     &mut events,
                 );
@@ -520,22 +570,31 @@ impl GameSimulation {
                 if let Some(mine) = mine_opt {
                     spawned_mines.push(mine);
                 }
+                if let Some(atgm) = atgm_opt {
+                    spawned_atgms.push(atgm);
+                }
             }
             self.shells.extend(spawned_shells);
             self.mines.extend(spawned_mines);
+            self.atgms.extend(spawned_atgms);
 
             resolve_tank_to_tank_collisions(&mut self.tanks, &self.arena);
             self.step_supply_drops(dt, &mut events);
             self.step_mines(dt, &mut events);
+            self.step_atgms(inputs, dt, &mut events);
         }
 
         // Always keep active shells flying cleanly even right after destruction
+        let bouncy_walls = self.config.bouncy_walls;
+        let wall_bounce_limit = self.config.wall_bounce_limit.clamp(1, 20);
         for shell_idx in 0..self.shells.len() {
             step_shell(
                 &mut self.shells[shell_idx],
                 &mut self.tanks,
                 &self.arena,
                 self.config.friendly_fire,
+                bouncy_walls,
+                wall_bounce_limit,
                 dt,
                 &mut events,
             );
@@ -751,6 +810,236 @@ impl GameSimulation {
         self.mines.retain(|m| m.alive);
     }
 
+    fn step_atgms(
+        &mut self,
+        inputs: &HashMap<String, PlayerInput>,
+        dt: f32,
+        events: &mut Vec<CombatEvent>,
+    ) {
+        let friendly_fire = self.config.friendly_fire;
+        for ai in 0..self.atgms.len() {
+            if !self.atgms[ai].alive {
+                continue;
+            }
+            self.atgms[ai].age += dt;
+            if self.atgms[ai].age >= 5.5 {
+                self.atgms[ai].alive = false;
+                continue;
+            }
+
+            // Update SACLOS aim target from owner's latest input
+            if let Some(inp) = inputs.get(&self.atgms[ai].owner_id) {
+                if inp.aim_x.is_finite() && inp.aim_y.is_finite() && (inp.aim_x != 0.0 || inp.aim_y != 0.0) {
+                    self.atgms[ai].aim_x = inp.aim_x;
+                    self.atgms[ai].aim_y = inp.aim_y;
+                }
+            }
+
+            // SACLOS Guidance (Wire-Guided or Laser-Guided)
+            if self.atgms[ai].guided {
+                let owner_pos = self
+                    .tanks
+                    .iter()
+                    .find(|t| t.id == self.atgms[ai].owner_id && t.alive)
+                    .map(|t| (t.x, t.y));
+
+                let Some((ox, oy)) = owner_pos else {
+                    self.atgms[ai].guided = false;
+                    continue;
+                };
+
+                // Line-of-sight check between launcher tank and missile
+                let los_ok = has_line_of_sight(
+                    ox,
+                    oy,
+                    self.atgms[ai].x,
+                    self.atgms[ai].y,
+                    &self.arena.obstacles,
+                );
+                if !los_ok {
+                    self.atgms[ai].guided = false;
+                    events.push(CombatEvent::AtgmGuidanceLost {
+                        tank_id: self.atgms[ai].owner_id.clone(),
+                        x: self.atgms[ai].x,
+                        y: self.atgms[ai].y,
+                        guidance: self.atgms[ai].guidance,
+                    });
+                } else {
+                    let dx = self.atgms[ai].aim_x - self.atgms[ai].x;
+                    let dy = self.atgms[ai].aim_y - self.atgms[ai].y;
+                    if dx * dx + dy * dy > 24.0 * 24.0 {
+                        let desired = dy.atan2(dx);
+                        let diff = angle_diff(self.atgms[ai].angle, desired);
+                        let diff_deg = rad_to_deg(diff.abs());
+                        if self.atgms[ai].guidance == GuidanceKind::WireGuided
+                            && diff_deg > self.atgms[ai].max_wire_angle_deg
+                        {
+                            self.atgms[ai].guided = false;
+                            events.push(CombatEvent::AtgmGuidanceLost {
+                                tank_id: self.atgms[ai].owner_id.clone(),
+                                x: self.atgms[ai].x,
+                                y: self.atgms[ai].y,
+                                guidance: GuidanceKind::WireGuided,
+                            });
+                        } else {
+                            let max_step = self.atgms[ai].turn_rate_rad * dt;
+                            self.atgms[ai].angle =
+                                move_angle_towards(self.atgms[ai].angle, desired, max_step);
+                        }
+                    }
+                }
+            }
+
+            // Advance missile and test collisions (obstacles, tanks, borders)
+            let start_x = self.atgms[ai].x;
+            let start_y = self.atgms[ai].y;
+            let dir_x = self.atgms[ai].angle.cos();
+            let dir_y = self.atgms[ai].angle.sin();
+            let step_dist = self.atgms[ai].speed * dt;
+            let end_x = start_x + dir_x * step_dist;
+            let end_y = start_y + dir_y * step_dist;
+
+            // 1. Solid obstacles
+            let mut best_t = 1.0_f32;
+            let mut hit_obs: Option<(f32, f32, f32, f32)> = None;
+            for o in &self.arena.obstacles {
+                if !o.blocks_shells {
+                    continue;
+                }
+                if let Some(h) = segment_vs_aabb(
+                    start_x, start_y, end_x, end_y, o.x, o.y, o.x + o.w, o.y + o.h,
+                ) {
+                    if h.t < best_t {
+                        best_t = h.t;
+                        hit_obs = Some((h.hit_x, h.hit_y, h.nx, h.ny));
+                    }
+                }
+            }
+
+            // 2. Tanks
+            let mut hit_tank: Option<(usize, f32, f32, f32, f32, crate::protocol::ArmorFace)> = None;
+            for (ti, tank) in self.tanks.iter().enumerate() {
+                if !tank.alive || tank.id == self.atgms[ai].owner_id {
+                    continue;
+                }
+                if !friendly_fire && self.atgms[ai].owner_team.is_ally_of(tank.team) {
+                    continue;
+                }
+                if let Some(h) = segment_vs_obb(
+                    start_x,
+                    start_y,
+                    end_x,
+                    end_y,
+                    tank.x,
+                    tank.y,
+                    tank.hull_angle,
+                    TANK_SPEC.half_length,
+                    TANK_SPEC.half_width,
+                ) {
+                    if h.t < best_t {
+                        best_t = h.t;
+                        hit_obs = None;
+                        hit_tank = Some((ti, h.hit_x, h.hit_y, h.world_nx, h.world_ny, h.face));
+                    }
+                }
+            }
+
+            if let Some((ti, hx, hy, nx, ny, face)) = hit_tank {
+                self.atgms[ai].alive = false;
+                let impact_angle_deg = compute_impact_angle_deg(dir_x, dir_y, nx, ny);
+                // Tandem HEAT warhead detonates on contact — NEVER ricochets off tank armor.
+                // Cap obliquity penalty so shaped-charge jets reliably punch through sloped plates;
+                // if truly stopped by extreme armor, emit NonPen (never Ricochet).
+                let base_armor = self.tanks[ti].tank_model.spec().armor_for(face);
+                let heat_cos = deg_to_rad(impact_angle_deg.min(24.0)).cos().max(0.25);
+                let effective_armor = base_armor / heat_cos;
+                let atgm_pen = self.atgms[ai].penetration;
+                let target_id = self.tanks[ti].id.clone();
+                let owner_id = self.atgms[ai].owner_id.clone();
+
+                if atgm_pen >= effective_armor {
+                    let is_crit = face == crate::protocol::ArmorFace::Rear;
+                    let mult = if is_crit {
+                        SHELL_SPEC.rear_crit_multiplier
+                    } else {
+                        1.0
+                    };
+                    let damage = (self.atgms[ai].damage as f32 * mult).round() as i32;
+
+                    self.tanks[ti].hp = (self.tanks[ti].hp - damage).max(0);
+                    self.tanks[ti].hit_flash = 1.0;
+                    let killed = self.tanks[ti].hp <= 0;
+                    let dx = self.tanks[ti].x;
+                    let dy = self.tanks[ti].y;
+                    if killed {
+                        self.tanks[ti].alive = false;
+                    }
+                    if let Some(shooter) = self.tanks.iter_mut().find(|t| t.id == owner_id) {
+                        shooter.stats.pens += 1;
+                        shooter.stats.damage_dealt += damage;
+                        if killed {
+                            shooter.stats.kills += 1;
+                        }
+                    }
+                    events.push(CombatEvent::Penetration {
+                        x: hx,
+                        y: hy,
+                        nx,
+                        ny,
+                        target_id: target_id.clone(),
+                        shooter_id: owner_id.clone(),
+                        face,
+                        damage,
+                        is_crit,
+                        impact_angle_deg: impact_angle_deg.round() as i32,
+                        effective_armor: effective_armor.round() as i32,
+                        shell_pen: atgm_pen.round() as i32,
+                    });
+                    if killed {
+                        events.push(CombatEvent::Destroyed {
+                            tank_id: target_id,
+                            killer_id: Some(owner_id),
+                            x: dx,
+                            y: dy,
+                        });
+                    }
+                } else {
+                    self.tanks[ti].stats.damage_blocked += self.atgms[ai].damage;
+                    events.push(CombatEvent::NonPen {
+                        x: hx,
+                        y: hy,
+                        nx,
+                        ny,
+                        target_id,
+                        shooter_id: owner_id,
+                        face,
+                        impact_angle_deg: impact_angle_deg.round() as i32,
+                        effective_armor: effective_armor.round() as i32,
+                        shell_pen: atgm_pen.round() as i32,
+                    });
+                }
+            } else if let Some((hx, hy, nx, ny)) = hit_obs {
+                self.atgms[ai].alive = false;
+                events.push(CombatEvent::WallHit {
+                    x: hx,
+                    y: hy,
+                    nx,
+                    ny,
+                });
+            } else if end_x < 0.0
+                || end_x > self.arena.world_width
+                || end_y < 0.0
+                || end_y > self.arena.world_height
+            {
+                self.atgms[ai].alive = false;
+            } else {
+                self.atgms[ai].x = end_x;
+                self.atgms[ai].y = end_y;
+            }
+        }
+        self.atgms.retain(|m| m.alive);
+    }
+
     fn check_win_condition(&mut self, events: &mut Vec<CombatEvent>) {
         if self.tanks.len() < 2 {
             return;
@@ -890,22 +1179,27 @@ fn pick_spawn(
     arena.spawns[fallback_idx % arena.spawns.len()]
 }
 
+#[allow(clippy::too_many_arguments)]
 fn step_tank(
     tank: &mut TankState,
     input: PlayerInput,
     arena: &ArenaConfig,
     next_shell_id: &mut u64,
     next_mine_id: &mut u64,
+    next_atgm_id: &mut u64,
     dt: f32,
     events: &mut Vec<CombatEvent>,
-) -> (Vec<ShellState>, Option<MineState>) {
+) -> (Vec<ShellState>, Option<MineState>, Option<AtgmState>) {
     if !tank.alive {
-        return (Vec::new(), None);
+        return (Vec::new(), None, None);
     }
 
     // Cooldowns and visual decay timers
     if tank.reload_timer > 0.0 {
         tank.reload_timer = (tank.reload_timer - dt).max(0.0);
+    }
+    if tank.atgm_cooldown > 0.0 {
+        tank.atgm_cooldown = (tank.atgm_cooldown - dt).max(0.0);
     }
     if tank.nitro_timer > 0.0 {
         tank.nitro_timer = (tank.nitro_timer - dt).max(0.0);
@@ -1028,6 +1322,70 @@ fn step_tank(
         );
     }
 
+    // Right-click ATGM / TOW launch (LightIfv vehicles only)
+    let mut launched_atgm: Option<AtgmState> = None;
+    if input.fire_atgm && tank.atgm_cooldown <= 0.0 {
+        if let Some(atgm_spec) = spec.atgm {
+            let dir_x = tank.turret_angle.cos();
+            let dir_y = tank.turret_angle.sin();
+            let pod_x = tank.x + dir_x * 26.0 - dir_y * 12.0;
+            let pod_y = tank.y + dir_y * 26.0 + dir_x * 12.0;
+            let mut blocked = false;
+            for o in &arena.obstacles {
+                if o.blocks_shells
+                    && segment_vs_aabb(tank.x, tank.y, pod_x, pod_y, o.x, o.y, o.x + o.w, o.y + o.h)
+                        .is_some()
+                {
+                    blocked = true;
+                    break;
+                }
+            }
+            if !blocked {
+                tank.atgm_cooldown = atgm_spec.reload_secs;
+                let aid = *next_atgm_id;
+                *next_atgm_id += 1;
+                let aim_x = if input.aim_x.is_finite() && (input.aim_x != 0.0 || input.aim_y != 0.0)
+                {
+                    input.aim_x
+                } else {
+                    pod_x + dir_x * 400.0
+                };
+                let aim_y = if input.aim_y.is_finite() && (input.aim_x != 0.0 || input.aim_y != 0.0)
+                {
+                    input.aim_y
+                } else {
+                    pod_y + dir_y * 400.0
+                };
+                events.push(CombatEvent::AtgmFired {
+                    tank_id: tank.id.clone(),
+                    x: pod_x,
+                    y: pod_y,
+                    angle: tank.turret_angle,
+                    guidance: atgm_spec.guidance,
+                });
+                launched_atgm = Some(AtgmState {
+                    id: aid,
+                    owner_id: tank.id.clone(),
+                    owner_team: tank.team,
+                    x: pod_x,
+                    y: pod_y,
+                    angle: tank.turret_angle,
+                    speed: atgm_spec.speed,
+                    turn_rate_rad: atgm_spec.turn_rate_rad,
+                    max_wire_angle_deg: atgm_spec.max_wire_angle_deg,
+                    guidance: atgm_spec.guidance,
+                    guided: true,
+                    aim_x,
+                    aim_y,
+                    penetration: atgm_spec.penetration,
+                    damage: atgm_spec.damage,
+                    age: 0.0,
+                    alive: true,
+                });
+            }
+        }
+    }
+
     // Fire cannon
     if input.fire && tank.reload_timer <= 0.0 {
         let dir_x = tank.turret_angle.cos();
@@ -1122,7 +1480,7 @@ fn step_tank(
                     alive: true,
                 });
             }
-            return (triple, planted_mine);
+            return (triple, planted_mine, launched_atgm);
         }
 
         return (
@@ -1147,10 +1505,11 @@ fn step_tank(
                 alive: true,
             }],
             planted_mine,
+            launched_atgm,
         );
     }
 
-    (Vec::new(), planted_mine)
+    (Vec::new(), planted_mine, launched_atgm)
 }
 
 fn clamp_and_resolve_obstacles(tank: &mut TankState, arena: &ArenaConfig, dampen_on_hit: bool) {
@@ -1234,11 +1593,14 @@ enum HitKind {
     },
 }
 
+#[allow(clippy::too_many_arguments)]
 fn step_shell(
     shell: &mut ShellState,
     tanks: &mut [TankState],
     arena: &ArenaConfig,
     friendly_fire: bool,
+    bouncy_walls: bool,
+    wall_bounce_limit: u8,
     dt: f32,
     events: &mut Vec<CombatEvent>,
 ) {
@@ -1247,7 +1609,12 @@ fn step_shell(
     }
 
     shell.age += dt;
-    if shell.age >= SHELL_SPEC.max_lifetime {
+    let max_lifetime = if bouncy_walls {
+        4.8
+    } else {
+        SHELL_SPEC.max_lifetime
+    };
+    if shell.age >= max_lifetime {
         shell.alive = false;
         return;
     }
@@ -1540,13 +1907,20 @@ fn step_shell(
                 let impact_angle_deg = compute_impact_angle_deg(dir_x, dir_y, nx, ny);
                 let refl = reflect_vector(dir_x, dir_y, nx, ny);
                 let is_ricochet_special = shell.special == SpecialShellKind::Ricochet5;
-                let can_bounce_wall = shell.bounces < shell.max_bounces
-                    && (is_ricochet_special || impact_angle_deg >= SHELL_SPEC.wall_ricochet_deg);
+                let wall_limit = if bouncy_walls {
+                    wall_bounce_limit.max(shell.max_bounces)
+                } else {
+                    shell.max_bounces
+                };
+                let can_bounce_wall = shell.bounces < wall_limit
+                    && (bouncy_walls
+                        || is_ricochet_special
+                        || impact_angle_deg >= SHELL_SPEC.wall_ricochet_deg);
 
                 if can_bounce_wall {
                     shell.bounces += 1;
-                    let spd_mult = if is_ricochet_special {
-                        0.94
+                    let spd_mult = if bouncy_walls || is_ricochet_special {
+                        0.96
                     } else {
                         SHELL_SPEC.ricochet_speed_mult
                     };
@@ -1586,12 +1960,18 @@ fn step_shell(
             } => {
                 shell.x = hit_x;
                 shell.y = hit_y;
-                if shell.special == SpecialShellKind::Ricochet5 && shell.bounces < shell.max_bounces
+                let wall_limit = if bouncy_walls {
+                    wall_bounce_limit.max(shell.max_bounces)
+                } else {
+                    shell.max_bounces
+                };
+                if (bouncy_walls || shell.special == SpecialShellKind::Ricochet5)
+                    && shell.bounces < wall_limit
                 {
                     let impact_angle_deg = compute_impact_angle_deg(dir_x, dir_y, nx, ny);
                     let refl = reflect_vector(dir_x, dir_y, nx, ny);
                     shell.bounces += 1;
-                    shell.speed *= 0.94;
+                    shell.speed *= 0.96;
                     shell.vx = refl.x * shell.speed;
                     shell.vy = refl.y * shell.speed;
                     shell.x = hit_x + nx * 3.5;

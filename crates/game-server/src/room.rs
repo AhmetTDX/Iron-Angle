@@ -312,6 +312,7 @@ struct HumanPlayer {
 struct BufferedInput {
     input: PlayerInput,
     latched_fire: bool,
+    latched_fire_atgm: bool,
     latched_use_item: bool,
 }
 
@@ -830,9 +831,11 @@ impl RoomActor {
                 // WebSocket runs over ordered TCP, so the newest frame is always authoritative
                 // (avoiding stuck `fire: true` if a client ever resets its sequence counter).
                 let prev_fire = buf.latched_fire;
+                let prev_atgm = buf.latched_fire_atgm;
                 let prev_use = buf.latched_use_item;
                 buf.input = input;
                 buf.latched_fire = prev_fire || input.fire;
+                buf.latched_fire_atgm = prev_atgm || input.fire_atgm;
                 buf.latched_use_item = prev_use || input.use_item;
             }
             None => {
@@ -841,6 +844,7 @@ impl RoomActor {
                     BufferedInput {
                         input,
                         latched_fire: input.fire,
+                        latched_fire_atgm: input.fire_atgm,
                         latched_use_item: input.use_item,
                     },
                 );
@@ -973,8 +977,10 @@ impl RoomActor {
         for (id, buf) in &mut self.latest_inputs {
             let mut inp = buf.input;
             inp.fire = inp.fire || buf.latched_fire;
+            inp.fire_atgm = inp.fire_atgm || buf.latched_fire_atgm;
             inp.use_item = inp.use_item || buf.latched_use_item;
             buf.latched_fire = false;
+            buf.latched_fire_atgm = false;
             buf.latched_use_item = false;
             if let Some(slot) = self.step_inputs.get_mut(id.as_str()) {
                 *slot = inp;
@@ -1417,6 +1423,7 @@ fn sanitize_config(mut config: RoomConfig) -> RoomConfig {
         config.max_players = config.max_players.clamp(2, mode_max);
     }
     config.drop_interval_secs = config.drop_interval_secs.clamp(5, 300);
+    config.wall_bounce_limit = config.wall_bounce_limit.clamp(1, 20);
     if config.custom_bots.len() > 5 {
         config.custom_bots.truncate(5);
     }

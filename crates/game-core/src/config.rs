@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
 use std::f32::consts::PI;
 
-use crate::protocol::{ArmorFace, GameMode, MapId, Nation, TankModelId, Team};
+use crate::protocol::{
+    ArmorFace, GameMode, GuidanceKind, MapId, Nation, TankClass, TankModelId, Team,
+};
 
 pub const TICK_RATE_HZ: u32 = 60;
 pub const FIXED_DT: f32 = 1.0 / 60.0;
@@ -16,12 +18,24 @@ pub const WORLD_WIDTH_FFA: f32 = 2200.0;
 pub const WORLD_HEIGHT_FFA: f32 = 1500.0;
 
 #[derive(Debug, Clone, Copy)]
+pub struct AtgmSpec {
+    pub damage: i32,
+    pub penetration: f32,
+    pub reload_secs: f32,
+    pub speed: f32,
+    pub turn_rate_rad: f32,
+    pub max_wire_angle_deg: f32,
+    pub guidance: GuidanceKind,
+}
+
+#[derive(Debug, Clone, Copy)]
 pub struct TankSpec {
     // Identity & progression
     pub id: TankModelId,
     pub name: &'static str,
     pub nation: Nation,
     pub tier: u8,
+    pub class: TankClass,
     // Physical footprint (consistent across all models for fair collision/angling)
     pub half_length: f32,
     pub half_width: f32,
@@ -38,6 +52,8 @@ pub struct TankSpec {
     pub move_speed: f32,
     pub hull_turn_speed: f32,
     pub turret_turn_speed: f32,
+    // Optional SACLOS ATGM/TOW launcher (Light/IFV class)
+    pub atgm: Option<AtgmSpec>,
     // Progression / economy
     pub unlock_cost: u32,
     // Derived arena physics speeds
@@ -98,6 +114,7 @@ impl TankSpec {
             name,
             nation,
             tier,
+            class: TankClass::Mbt,
             half_length: 38.0,
             half_width: 24.0,
             turret_radius: 17.0,
@@ -112,11 +129,68 @@ impl TankSpec {
             move_speed,
             hull_turn_speed,
             turret_turn_speed,
+            atgm: None,
             unlock_cost,
             max_forward_speed,
             max_reverse_speed,
             accel,
             drag: 5.2,
+            shell_speed,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    const fn build_ifv(
+        id: TankModelId,
+        name: &'static str,
+        nation: Nation,
+        tier: u8,
+        max_hp: i32,
+        armor_front: f32,
+        armor_side: f32,
+        armor_rear: f32,
+        penetration: f32,
+        damage: i32,
+        reload_secs: f32,
+        move_speed: f32,
+        atgm: AtgmSpec,
+    ) -> Self {
+        let max_forward_speed = move_speed * 4.2;
+        let max_reverse_speed = max_forward_speed * 0.65;
+        let accel = max_forward_speed * 2.65;
+        // ~35% faster hull & turret traverse than comparable MBTs
+        let base_hull_turn = 1.45 + (move_speed - 38.0) * 0.030;
+        let hull_turn_speed = base_hull_turn * 1.35;
+        let turret_turn_speed = hull_turn_speed * 1.52;
+        let shell_speed = 1140.0 + (tier as f32 - 1.0) * 25.0;
+        let unlock_cost = Self::unlock_cost_for_tier(tier);
+
+        Self {
+            id,
+            name,
+            nation,
+            tier,
+            class: TankClass::LightIfv,
+            half_length: 38.0,
+            half_width: 24.0,
+            turret_radius: 14.5,
+            barrel_length: 48.0,
+            max_hp,
+            armor_front,
+            armor_side,
+            armor_rear,
+            penetration,
+            damage,
+            reload_secs,
+            move_speed,
+            hull_turn_speed,
+            turret_turn_speed,
+            atgm: Some(atgm),
+            unlock_cost,
+            max_forward_speed,
+            max_reverse_speed,
+            accel,
+            drag: 5.4,
             shell_speed,
         }
     }
@@ -165,6 +239,48 @@ impl TankSpec {
             UkChallenger2 => Self::build(UkChallenger2, "Challenger 2", Uk, 4, 1450, 195.0, 95.0, 55.0, 184.0, 280, 3.2, 42.0),
             UkChallenger1 => Self::build(UkChallenger1, "Challenger 1", Uk, 5, 1600, 215.0, 100.0, 55.0, 204.0, 305, 3.1, 46.0),
             UkChallenger3 => Self::build(UkChallenger3, "Challenger 3", Uk, 6, 1850, 250.0, 115.0, 65.0, 242.0, 350, 3.0, 48.0),
+
+            // ============ LIGHT TANKS / IFVs + SACLOS ATGM (T3 & T5) ============
+            TrAcv15Aic => Self::build_ifv(
+                TrAcv15Aic, "ACV-15 (AİC)", Turkey, 3, 620, 38.0, 20.0, 12.0, 95.0, 32, 0.35, 66.0,
+                AtgmSpec { damage: 425, penetration: 285.0, reload_secs: 10.5, speed: 470.0, turn_rate_rad: 1.95, max_wire_angle_deg: 50.0, guidance: GuidanceKind::WireGuided },
+            ),
+            TrParsIv8x8 => Self::build_ifv(
+                TrParsIv8x8, "Pars IV 8x8", Turkey, 5, 780, 48.0, 24.0, 15.0, 118.0, 40, 0.32, 74.0,
+                AtgmSpec { damage: 495, penetration: 320.0, reload_secs: 9.5, speed: 520.0, turn_rate_rad: 2.20, max_wire_angle_deg: 75.0, guidance: GuidanceKind::LaserGuided },
+            ),
+            RuBmp2m => Self::build_ifv(
+                RuBmp2m, "BMP-2M (Berezhok)", Russia, 3, 600, 36.0, 18.0, 12.0, 98.0, 34, 0.30, 68.0,
+                AtgmSpec { damage: 410, penetration: 290.0, reload_secs: 9.5, speed: 500.0, turn_rate_rad: 2.15, max_wire_angle_deg: 75.0, guidance: GuidanceKind::LaserGuided },
+            ),
+            RuBtr90 => Self::build_ifv(
+                RuBtr90, "BTR-90", Russia, 5, 760, 45.0, 22.0, 14.0, 115.0, 38, 0.30, 78.0,
+                AtgmSpec { damage: 475, penetration: 315.0, reload_secs: 9.0, speed: 525.0, turn_rate_rad: 2.25, max_wire_angle_deg: 75.0, guidance: GuidanceKind::LaserGuided },
+            ),
+            UsM3a3Bradley => Self::build_ifv(
+                UsM3a3Bradley, "M3A3 Bradley", Usa, 3, 650, 42.0, 22.0, 14.0, 92.0, 30, 0.36, 64.0,
+                AtgmSpec { damage: 440, penetration: 295.0, reload_secs: 10.0, speed: 475.0, turn_rate_rad: 1.95, max_wire_angle_deg: 52.0, guidance: GuidanceKind::WireGuided },
+            ),
+            UsStrykerM1134 => Self::build_ifv(
+                UsStrykerM1134, "Stryker M1134 / Dragoon", Usa, 5, 770, 46.0, 23.0, 15.0, 114.0, 38, 0.33, 73.0,
+                AtgmSpec { damage: 485, penetration: 325.0, reload_secs: 9.8, speed: 490.0, turn_rate_rad: 2.05, max_wire_angle_deg: 54.0, guidance: GuidanceKind::WireGuided },
+            ),
+            DeMarder1a3 => Self::build_ifv(
+                DeMarder1a3, "Marder 1A3", Germany, 3, 640, 44.0, 22.0, 14.0, 90.0, 28, 0.28, 67.0,
+                AtgmSpec { damage: 415, penetration: 280.0, reload_secs: 10.0, speed: 475.0, turn_rate_rad: 1.90, max_wire_angle_deg: 50.0, guidance: GuidanceKind::WireGuided },
+            ),
+            DeWiesel1a2Tow => Self::build_ifv(
+                DeWiesel1a2Tow, "Wiesel 1A2 TOW", Germany, 5, 660, 30.0, 16.0, 10.0, 85.0, 25, 0.32, 76.0,
+                AtgmSpec { damage: 520, penetration: 340.0, reload_secs: 8.8, speed: 495.0, turn_rate_rad: 2.10, max_wire_angle_deg: 55.0, guidance: GuidanceKind::WireGuided },
+            ),
+            UkFv510Warrior => Self::build_ifv(
+                UkFv510Warrior, "FV510 Warrior", Uk, 3, 680, 46.0, 26.0, 16.0, 100.0, 36, 0.40, 63.0,
+                AtgmSpec { damage: 425, penetration: 285.0, reload_secs: 10.5, speed: 470.0, turn_rate_rad: 1.85, max_wire_angle_deg: 50.0, guidance: GuidanceKind::WireGuided },
+            ),
+            UkAjax => Self::build_ifv(
+                UkAjax, "Ajax", Uk, 5, 820, 54.0, 28.0, 18.0, 122.0, 44, 0.38, 68.0,
+                AtgmSpec { damage: 475, penetration: 315.0, reload_secs: 10.2, speed: 515.0, turn_rate_rad: 2.20, max_wire_angle_deg: 75.0, guidance: GuidanceKind::LaserGuided },
+            ),
         }
     }
 }

@@ -11,6 +11,8 @@ game-core = { workspace = true }
 game-server = { workspace = true }
 gpui = "0.3"
 gpui_platform = { version = "0.3", features = ["font-kit"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+rodio = { version = "0.19", default-features = false, features = ["wav", "mp3", "vorbis"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "macros"] }

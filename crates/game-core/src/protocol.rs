@@ -217,6 +217,22 @@ impl Nation {
         }
     }
 
+    pub const fn light_ifvs(self) -> [TankModelId; 2] {
+        match self {
+            Nation::Turkey => [TankModelId::TrAcv15Aic, TankModelId::TrParsIv8x8],
+            Nation::Russia => [TankModelId::RuBmp2m, TankModelId::RuBtr90],
+            Nation::Usa => [TankModelId::UsM3a3Bradley, TankModelId::UsStrykerM1134],
+            Nation::Germany => [TankModelId::DeMarder1a3, TankModelId::DeWiesel1a2Tow],
+            Nation::Uk => [TankModelId::UkFv510Warrior, TankModelId::UkAjax],
+        }
+    }
+
+    pub const fn all_vehicles(self) -> [TankModelId; 8] {
+        let m = self.tanks();
+        let l = self.light_ifvs();
+        [m[0], m[1], m[2], l[0], m[3], m[4], l[1], m[5]]
+    }
+
     pub const fn tank_for_tier(self, tier: u8) -> TankModelId {
         let idx = match tier {
             1 => 0,
@@ -230,8 +246,41 @@ impl Nation {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TankClass {
+    #[default]
+    Mbt,
+    LightIfv,
+}
+
+impl TankClass {
+    pub const fn label_tr(self) -> &'static str {
+        match self {
+            TankClass::Mbt => "MBT",
+            TankClass::LightIfv => "Hafif & ATGM",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuidanceKind {
+    WireGuided,
+    LaserGuided,
+}
+
+impl GuidanceKind {
+    pub const fn label_tr(self) -> &'static str {
+        match self {
+            GuidanceKind::WireGuided => "TELLİ",
+            GuidanceKind::LaserGuided => "LAZER",
+        }
+    }
+}
+
 /// Visual chassis/turret archetype used by the 2.5D renderer (15 authentic real-life MBT
-/// families) while keeping exact physical collision dimensions identical across all 30 tanks.
+/// families + tracked/wheeled IFV archetypes) while keeping exact physical collision dimensions identical.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TankVisualStyle {
     M48Patton,
@@ -249,6 +298,8 @@ pub enum TankVisualStyle {
     CenturionVickers,
     Chieftain,
     Challenger,
+    LightIfvTracked,
+    LightIfvWheeled,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -289,6 +340,17 @@ pub enum TankModelId {
     UkChallenger2,
     UkChallenger1,
     UkChallenger3,
+    // Light Tanks / IFVs with SACLOS ATGM (Tier 3 & Tier 5 per nation)
+    TrAcv15Aic,
+    TrParsIv8x8,
+    RuBmp2m,
+    RuBtr90,
+    UsM3a3Bradley,
+    UsStrykerM1134,
+    DeMarder1a3,
+    DeWiesel1a2Tow,
+    UkFv510Warrior,
+    UkAjax,
 }
 
 /// Backwards-compatible alias for `TankModelId`.
@@ -339,8 +401,25 @@ impl TankModelId {
         TankModelId::UkChallenger3,
     ];
 
+    pub const ALL_LIGHT_IFVS: [TankModelId; 10] = [
+        TankModelId::TrAcv15Aic,
+        TankModelId::TrParsIv8x8,
+        TankModelId::RuBmp2m,
+        TankModelId::RuBtr90,
+        TankModelId::UsM3a3Bradley,
+        TankModelId::UsStrykerM1134,
+        TankModelId::DeMarder1a3,
+        TankModelId::DeWiesel1a2Tow,
+        TankModelId::UkFv510Warrior,
+        TankModelId::UkAjax,
+    ];
+
     pub const fn spec(self) -> crate::config::TankSpec {
         crate::config::TankSpec::for_model(self)
+    }
+
+    pub const fn tank_class(self) -> TankClass {
+        self.spec().class
     }
 
     pub const fn name(self) -> &'static str {
@@ -408,6 +487,18 @@ impl TankModelId {
             TankModelId::UkChallenger2
             | TankModelId::UkChallenger1
             | TankModelId::UkChallenger3 => TankVisualStyle::Challenger,
+
+            TankModelId::TrAcv15Aic
+            | TankModelId::RuBmp2m
+            | TankModelId::UsM3a3Bradley
+            | TankModelId::DeMarder1a3
+            | TankModelId::DeWiesel1a2Tow
+            | TankModelId::UkFv510Warrior
+            | TankModelId::UkAjax => TankVisualStyle::LightIfvTracked,
+
+            TankModelId::TrParsIv8x8 | TankModelId::RuBtr90 | TankModelId::UsStrykerM1134 => {
+                TankVisualStyle::LightIfvWheeled
+            }
         }
     }
 
@@ -551,6 +642,8 @@ pub struct PlayerInput {
     pub aim_y: f32,
     pub fire: bool,
     #[serde(default)]
+    pub fire_atgm: bool,
+    #[serde(default)]
     pub use_item: bool,
 }
 
@@ -560,6 +653,10 @@ fn default_drops_enabled() -> bool {
 
 fn default_drop_interval_secs() -> u16 {
     25
+}
+
+fn default_wall_bounce_limit() -> u8 {
+    3
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -584,6 +681,10 @@ pub struct RoomConfig {
     #[serde(default = "default_drop_interval_secs")]
     pub drop_interval_secs: u16,
     #[serde(default)]
+    pub bouncy_walls: bool,
+    #[serde(default = "default_wall_bounce_limit")]
+    pub wall_bounce_limit: u8,
+    #[serde(default)]
     pub custom_bots: Vec<CustomBotSpec>,
 }
 
@@ -598,6 +699,8 @@ impl RoomConfig {
             max_players: mode.max_players(),
             drops_enabled: true,
             drop_interval_secs: 25,
+            bouncy_walls: false,
+            wall_bounce_limit: 3,
             custom_bots: Vec::new(),
         }
     }
@@ -754,6 +857,8 @@ pub struct TankSnapshot {
     pub max_hp: i32,
     pub alive: bool,
     pub reload_timer: f32,
+    #[serde(default)]
+    pub atgm_cooldown: f32,
     pub recoil: f32,
     pub hit_flash: f32,
     pub ricochet_flash: f32,
@@ -831,6 +936,20 @@ pub struct RoundSummary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AtgmSnapshot {
+    pub id: u64,
+    pub owner_id: String,
+    pub owner_team: Team,
+    pub x: f32,
+    pub y: f32,
+    pub angle: f32,
+    pub guidance: GuidanceKind,
+    pub guided: bool,
+    pub aim_x: f32,
+    pub aim_y: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorldSnapshot {
     pub tick: u64,
     pub time: f32,
@@ -848,9 +967,13 @@ pub struct WorldSnapshot {
     #[serde(default)]
     pub mines: Vec<MineSnapshot>,
     #[serde(default)]
+    pub atgms: Vec<AtgmSnapshot>,
+    #[serde(default)]
     pub drops_enabled: bool,
     #[serde(default)]
     pub next_drop_timer: f32,
+    #[serde(default)]
+    pub bouncy_walls: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -957,6 +1080,19 @@ pub enum CombatEvent {
         tank_id: String,
         x: f32,
         y: f32,
+    },
+    AtgmFired {
+        tank_id: String,
+        x: f32,
+        y: f32,
+        angle: f32,
+        guidance: GuidanceKind,
+    },
+    AtgmGuidanceLost {
+        tank_id: String,
+        x: f32,
+        y: f32,
+        guidance: GuidanceKind,
     },
     RoundOver {
         summary: RoundSummary,

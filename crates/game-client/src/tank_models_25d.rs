@@ -39,6 +39,152 @@ impl Canvas25D {
         self.stroke_poly(window, &pts, width, color);
     }
 
+    fn wheeled_8x8_axle_xs(model: TankModelId) -> [f32; 4] {
+        match model {
+            // BTR-90 signature 2+2 axle layout with wider central side-door gap
+            TankModelId::RuBtr90 => [-28.0, -13.0, 9.5, 24.5],
+            // Pars IV 8x8 & Stryker M1134 balanced 4-axle 8x8 spacing
+            _ => [-27.0, -9.5, 8.0, 25.5],
+        }
+    }
+
+    /// Draws ground-level 8x8 off-road rubber tires, axles, tread lugs, sidewalls, hubs,
+    /// and a narrow V-hull underbody for wheeled armored vehicles (NO steel tracks!).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_wheeled_8x8_chassis_25d(
+        &self,
+        window: &mut Window,
+        tank: &TankSnapshot,
+        palette: &TankPalette,
+        vhx: f32,
+        vhy: f32,
+        hc: f32,
+        hs: f32,
+    ) {
+        let axles = Self::wheeled_8x8_axle_xs(tank.tank_model);
+        let tire_len = 12.2_f32;
+        let tire_w = 6.6_f32;
+        let left_y = -vhy - 2.8;
+        let right_y = vhy - tire_w + 2.8;
+
+        // 1. Cross-axles & suspension struts connecting left/right wheel hubs
+        {
+            let mut axle_pb = PathBuilder::fill();
+            for &ax in &axles {
+                self.push_rot_rect_to_builder(
+                    &mut axle_pb,
+                    tank.x,
+                    tank.y,
+                    hc,
+                    hs,
+                    ax - 1.8,
+                    -vhy + 0.5,
+                    3.6,
+                    vhy * 2.0 - 1.0,
+                    0.0,
+                );
+            }
+            if let Ok(path) = axle_pb.build() {
+                window.paint_path(path, hex_hsla(0x1b212b, 0.96));
+            }
+        }
+
+        // 2. Narrow lower V-hull underbody belly (leaves open gaps between all 4 wheels per side)
+        self.fill_rot_rect(
+            window,
+            tank.x,
+            tank.y,
+            tank.hull_angle,
+            -vhx + 4.0,
+            -vhy + 4.4,
+            vhx * 2.0 - 8.0,
+            vhy * 2.0 - 8.8,
+            0.0,
+            palette.hull_dark,
+        );
+
+        // 3. Individual rubber tire contact shadows
+        {
+            let mut sh_pb = PathBuilder::fill();
+            for &ax in &axles {
+                let x0 = ax - tire_len * 0.5;
+                self.push_rot_rect_to_builder(&mut sh_pb, tank.x + 2.5, tank.y + 3.0, hc, hs, x0, left_y, tire_len, tire_w, 0.0);
+                self.push_rot_rect_to_builder(&mut sh_pb, tank.x + 2.5, tank.y + 3.0, hc, hs, x0, right_y, tire_len, tire_w, 0.0);
+            }
+            if let Ok(path) = sh_pb.build() {
+                window.paint_path(path, hex_hsla(0x000000, 0.42));
+            }
+        }
+
+        // 4. 8 distinct chunky off-road rubber tires (beveled octagons so corners look rounded!)
+        for &ax in &axles {
+            let x0 = ax - tire_len * 0.5;
+            let x1 = ax + tire_len * 0.5;
+            for &ty0 in &[left_y, right_y] {
+                let ty1 = ty0 + tire_w;
+                let tire_poly: [(f32, f32); 8] = [
+                    (x0 + 1.8, ty0),
+                    (x1 - 1.8, ty0),
+                    (x1, ty0 + 1.4),
+                    (x1, ty1 - 1.4),
+                    (x1 - 1.8, ty1),
+                    (x0 + 1.8, ty1),
+                    (x0, ty1 - 1.4),
+                    (x0, ty0 + 1.4),
+                ];
+                self.fill_rot_poly(
+                    window,
+                    tank.x,
+                    tank.y,
+                    tank.hull_angle,
+                    &tire_poly,
+                    -0.8,
+                    hex_hsla(0x12161d, 1.0),
+                );
+                self.stroke_rot_poly(
+                    window,
+                    tank.x,
+                    tank.y,
+                    tank.hull_angle,
+                    &tire_poly,
+                    -0.8,
+                    1.0,
+                    hex_hsla(0x05070a, 0.92),
+                );
+            }
+        }
+
+        // 5. Outer rubber sidewall highlight + chunky off-road tread lugs + central wheel hub caps
+        {
+            let mut sidewall_pb = PathBuilder::fill();
+            let mut tread_pb = PathBuilder::fill();
+            let mut hub_pb = PathBuilder::fill();
+            for &ax in &axles {
+                let x0 = ax - tire_len * 0.5;
+                // Subtle outer rubber sidewall shoulder
+                self.push_rot_rect_to_builder(&mut sidewall_pb, tank.x, tank.y, hc, hs, x0 + 1.6, left_y + 0.5, tire_len - 3.2, 1.6, -1.0);
+                self.push_rot_rect_to_builder(&mut sidewall_pb, tank.x, tank.y, hc, hs, x0 + 1.6, right_y + tire_w - 2.1, tire_len - 3.2, 1.6, -1.0);
+                // 3 chunky transverse off-road rubber tread blocks per tire
+                for &dx in &[-3.6, 0.0, 3.6] {
+                    self.push_rot_rect_to_builder(&mut tread_pb, tank.x, tank.y, hc, hs, ax + dx - 1.0, left_y + 2.0, 2.0, tire_w - 2.6, -1.0);
+                    self.push_rot_rect_to_builder(&mut tread_pb, tank.x, tank.y, hc, hs, ax + dx - 1.0, right_y + 0.6, 2.0, tire_w - 2.6, -1.0);
+                }
+                // Metallic rim / hub axle cap on outer flank of each wheel
+                self.push_rot_rect_to_builder(&mut hub_pb, tank.x, tank.y, hc, hs, ax - 1.7, left_y + 0.2, 3.4, 1.5, -1.1);
+                self.push_rot_rect_to_builder(&mut hub_pb, tank.x, tank.y, hc, hs, ax - 1.7, right_y + tire_w - 1.7, 3.4, 1.5, -1.1);
+            }
+            if let Ok(path) = sidewall_pb.build() {
+                window.paint_path(path, hex_hsla(0x28313e, 0.90));
+            }
+            if let Ok(path) = tread_pb.build() {
+                window.paint_path(path, hex_hsla(0x364152, 0.86));
+            }
+            if let Ok(path) = hub_pb.build() {
+                window.paint_path(path, hex_hsla(0x64748b, 0.92));
+            }
+        }
+    }
+
     /// Draws authentic real-world top-down 2.5D upper hull geometry, side skirts, ERA blocks,
     /// camo patches, driver hatches, and engine decks for all 15 MBT families (30 tanks).
     #[allow(clippy::too_many_arguments)]
@@ -577,6 +723,204 @@ impl Canvas25D {
                 self.stroke_rot_rect(window, tank.x, tank.y, tank.hull_angle, -vhx - 3.6, -15.5, 5.6, 11.2, hull_lift + 0.5, 1.1, hex_hsla(0x0f172a, 0.85));
                 self.stroke_rot_rect(window, tank.x, tank.y, tank.hull_angle, -vhx - 3.6, 4.3, 5.6, 11.2, hull_lift + 0.5, 1.1, hex_hsla(0x0f172a, 0.85));
             }
+
+            // =====================================================================
+            // 16. LIGHT IFV (TRACKED) — ACV-15, BMP-2M, Bradley, Marder, Wiesel, Warrior, Ajax
+            // =====================================================================
+            TankVisualStyle::LightIfvTracked => {
+                // Sleek sloped IFV side skirts
+                let mut skirt_pb = PathBuilder::fill();
+                self.push_rot_rect_to_builder(&mut skirt_pb, tank.x, tank.y, hc, hs, -vhx + 1.5, -vhy - 0.5, vhx * 2.0 - 3.0, 4.5, hull_lift + 0.6);
+                self.push_rot_rect_to_builder(&mut skirt_pb, tank.x, tank.y, hc, hs, -vhx + 1.5, vhy - 4.0, vhx * 2.0 - 3.0, 4.5, hull_lift + 0.6);
+                if let Ok(path) = skirt_pb.build() {
+                    window.paint_path(path, palette.hull_dark);
+                }
+                // Sloped front glacis IFV hull body
+                let hull_poly: [(f32, f32); 6] = [
+                    (vhx + 1.5, -vhy + 7.5),
+                    (vhx + 1.5, vhy - 7.5),
+                    (vhx - 7.5, vhy - 3.6),
+                    (-vhx + 1.5, vhy - 3.6),
+                    (-vhx + 1.5, -vhy + 3.6),
+                    (vhx - 7.5, -vhy + 3.6),
+                ];
+                self.fill_rot_poly(window, tank.x, tank.y, tank.hull_angle, &hull_poly, hull_lift, palette.hull_main);
+                self.stroke_rot_poly(window, tank.x, tank.y, tank.hull_angle, &hull_poly, hull_lift, 1.3, hex_hsla(0x0f172a, 0.90));
+                // Front engine grille (IFVs have front-mounted engines!)
+                self.fill_rot_rect(window, tank.x, tank.y, tank.hull_angle, vhx - 14.0, -3.0, 9.5, 11.0, hull_lift, hex_hsla(0x111827, 0.82));
+                // Rear troop compartment roof hatches
+                self.fill_rot_rect(window, tank.x, tank.y, tank.hull_angle, -vhx + 4.5, -10.5, 11.5, 9.0, hull_lift, palette.hull_top.opacity(0.45));
+                self.fill_rot_rect(window, tank.x, tank.y, tank.hull_angle, -vhx + 4.5, 1.5, 11.5, 9.0, hull_lift, palette.hull_top.opacity(0.45));
+                self.stroke_rot_rect(window, tank.x, tank.y, tank.hull_angle, -vhx + 4.5, -10.5, 11.5, 9.0, hull_lift, 1.0, hex_hsla(0x0f172a, 0.72));
+                self.stroke_rot_rect(window, tank.x, tank.y, tank.hull_angle, -vhx + 4.5, 1.5, 11.5, 9.0, hull_lift, 1.0, hex_hsla(0x0f172a, 0.72));
+            }
+
+            // =====================================================================
+            // 17. LIGHT IFV (8x8 WHEELED) — Pars IV 8x8, BTR-90, Stryker M1134
+            // =====================================================================
+            TankVisualStyle::LightIfvWheeled => {
+                let axles = Self::wheeled_8x8_axle_xs(model);
+
+                // Sculpted wheel-arch fender eyebrows over all 4 axles (leaves wheel wells visibly open!)
+                {
+                    let mut arch_pb = PathBuilder::fill();
+                    for &ax in &axles {
+                        self.push_rot_rect_to_builder(&mut arch_pb, tank.x, tank.y, hc, hs, ax - 6.8, -vhy + 1.0, 13.6, 2.6, hull_lift + 1.2);
+                        self.push_rot_rect_to_builder(&mut arch_pb, tank.x, tank.y, hc, hs, ax - 6.8, vhy - 3.6, 13.6, 2.6, hull_lift + 1.2);
+                    }
+                    if let Ok(path) = arch_pb.build() {
+                        window.paint_path(path, palette.hull_dark);
+                    }
+                }
+
+                match model {
+                    // -------------------------------------------------------------
+                    // TR PARS IV 8x8: Sleek modern angular faceted Turkish 8x8 hull
+                    // -------------------------------------------------------------
+                    TankModelId::TrParsIv8x8 => {
+                        let hull_poly: [(f32, f32); 10] = [
+                            (vhx + 3.0, -8.5),
+                            (vhx + 3.0, 8.5),
+                            (vhx - 6.5, vhy - 2.6),
+                            (-vhx + 6.5, vhy - 2.6),
+                            (-vhx + 1.0, vhy - 5.2),
+                            (-vhx + 0.5, vhy - 9.5),
+                            (-vhx + 0.5, -vhy + 9.5),
+                            (-vhx + 1.0, -vhy + 5.2),
+                            (-vhx + 6.5, -vhy + 2.6),
+                            (vhx - 6.5, -vhy + 2.6),
+                        ];
+                        self.fill_rot_poly(window, tank.x, tank.y, tank.hull_angle, &hull_poly, hull_lift, palette.hull_main);
+                        paint_tsk_camo(window);
+                        self.stroke_rot_poly(window, tank.x, tank.y, tank.hull_angle, &hull_poly, hull_lift, 1.4, hex_hsla(0x0f172a, 0.92));
+
+                        // Faceted sloped side armor bevel strips (Pars IV signature)
+                        self.fill_rot_rect(window, tank.x, tank.y, tank.hull_angle, -vhx + 8.5, -vhy + 3.2, vhx * 1.55, 3.0, hull_lift, palette.hull_top.opacity(0.42));
+                        self.fill_rot_rect(window, tank.x, tank.y, tank.hull_angle, -vhx + 8.5, vhy - 6.2, vhx * 1.55, 3.0, hull_lift, palette.hull_top.opacity(0.42));
+
+                        // Iconic Pars IV panoramic 3-pane armored driver glazing at front nose!
+                        let glass_col = hex_hsla(0x0c1e2e, 0.96);
+                        let glass_trim = hex_hsla(0x38bdf8, 0.62);
+                        self.fill_rot_rect(window, tank.x, tank.y, tank.hull_angle, vhx - 5.5, -5.8, 4.6, 11.6, hull_lift, glass_col);
+                        self.stroke_rot_rect(window, tank.x, tank.y, tank.hull_angle, vhx - 5.5, -5.8, 4.6, 11.6, hull_lift, 1.0, glass_trim);
+                        self.fill_rot_poly(
+                            window, tank.x, tank.y, tank.hull_angle,
+                            &[(vhx - 1.5, -6.5), (vhx - 5.2, -6.5), (vhx - 9.2, -11.8), (vhx - 4.8, -11.4)],
+                            hull_lift, glass_col,
+                        );
+                        self.fill_rot_poly(
+                            window, tank.x, tank.y, tank.hull_angle,
+                            &[(vhx - 1.5, 6.5), (vhx - 5.2, 6.5), (vhx - 9.2, 11.8), (vhx - 4.8, 11.4)],
+                            hull_lift, glass_col,
+                        );
+
+                        // Right-mid engine intake louvers + rear twin troop deck hatches
+                        self.fill_rot_rect(window, tank.x, tank.y, tank.hull_angle, 4.5, 7.2, 13.0, 6.2, hull_lift, hex_hsla(0x111827, 0.85));
+                        self.fill_rot_rect(window, tank.x, tank.y, tank.hull_angle, -vhx + 5.0, -10.5, 13.5, 9.2, hull_lift, palette.hull_top.opacity(0.36));
+                        self.fill_rot_rect(window, tank.x, tank.y, tank.hull_angle, -vhx + 5.0, 1.3, 13.5, 9.2, hull_lift, palette.hull_top.opacity(0.36));
+                        self.stroke_rot_rect(window, tank.x, tank.y, tank.hull_angle, -vhx + 5.0, -10.5, 13.5, 9.2, hull_lift, 1.0, hex_hsla(0x0f172a, 0.72));
+                        self.stroke_rot_rect(window, tank.x, tank.y, tank.hull_angle, -vhx + 5.0, 1.3, 13.5, 9.2, hull_lift, 1.0, hex_hsla(0x0f172a, 0.72));
+                    }
+
+                    // -------------------------------------------------------------
+                    // RU BTR-90: Elongated boat-shaped pointed amphibious nose + louvers
+                    // -------------------------------------------------------------
+                    TankModelId::RuBtr90 => {
+                        let hull_poly: [(f32, f32); 10] = [
+                            (vhx + 4.8, -4.6),
+                            (vhx + 4.8, 4.6),
+                            (vhx - 7.5, vhy - 2.6),
+                            (-vhx + 8.5, vhy - 2.6),
+                            (-vhx + 1.0, vhy - 5.8),
+                            (-vhx - 0.5, vhy - 10.2),
+                            (-vhx - 0.5, -vhy + 10.2),
+                            (-vhx + 1.0, -vhy + 5.8),
+                            (-vhx + 8.5, -vhy + 2.6),
+                            (vhx - 7.5, -vhy + 2.6),
+                        ];
+                        self.fill_rot_poly(window, tank.x, tank.y, tank.hull_angle, &hull_poly, hull_lift, palette.hull_main);
+                        self.stroke_rot_poly(window, tank.x, tank.y, tank.hull_angle, &hull_poly, hull_lift, 1.4, hex_hsla(0x0f172a, 0.92));
+
+                        // Pointed boat-prow glacis highlight + iconic wave-breaker trim vane!
+                        self.fill_rot_poly(
+                            window, tank.x, tank.y, tank.hull_angle,
+                            &[(vhx + 3.8, -4.2), (vhx + 3.8, 4.2), (vhx - 8.5, vhy - 4.4), (vhx - 8.5, -vhy + 4.4)],
+                            hull_lift, palette.hull_top.opacity(0.45),
+                        );
+                        self.fill_rot_rect(window, tank.x, tank.y, tank.hull_angle, vhx - 1.2, -9.0, 2.4, 18.0, hull_lift - 0.8, palette.hull_dark);
+                        self.stroke_rot_rect(window, tank.x, tank.y, tank.hull_angle, vhx - 1.2, -9.0, 2.4, 18.0, hull_lift - 0.8, 0.9, hex_hsla(0x0f172a, 0.85));
+
+                        // Twin front vision shutters + side firing ports along upper hull chines
+                        self.fill_rot_rect(window, tank.x, tank.y, tank.hull_angle, vhx - 13.5, -9.5, 5.2, 6.8, hull_lift, hex_hsla(0x0f172a, 0.88));
+                        self.fill_rot_rect(window, tank.x, tank.y, tank.hull_angle, vhx - 13.5, 2.7, 5.2, 6.8, hull_lift, hex_hsla(0x0f172a, 0.88));
+                        let mut ports_pb = PathBuilder::fill();
+                        for &px_loc in &[-6.0, 1.5, 9.0] {
+                            self.push_rot_rect_to_builder(&mut ports_pb, tank.x, tank.y, hc, hs, px_loc, -vhy + 3.4, 3.0, 2.0, hull_lift);
+                            self.push_rot_rect_to_builder(&mut ports_pb, tank.x, tank.y, hc, hs, px_loc, vhy - 5.4, 3.0, 2.0, hull_lift);
+                        }
+                        if let Ok(path) = ports_pb.build() {
+                            window.paint_path(path, hex_hsla(0x0f172a, 0.85));
+                        }
+
+                        // Rear twin engine exhaust louvers + twin amphibious water-jet shrouds at stern!
+                        self.fill_rot_rect(window, tank.x, tank.y, tank.hull_angle, -vhx + 5.5, -12.5, 13.5, 10.2, hull_lift, hex_hsla(0x111827, 0.86));
+                        self.fill_rot_rect(window, tank.x, tank.y, tank.hull_angle, -vhx + 5.5, 2.3, 13.5, 10.2, hull_lift, hex_hsla(0x111827, 0.86));
+                        self.fill_rot_rect(window, tank.x, tank.y, tank.hull_angle, -vhx - 2.6, -8.5, 3.4, 5.5, hull_lift + 1.0, hex_hsla(0x1e293b, 0.96));
+                        self.fill_rot_rect(window, tank.x, tank.y, tank.hull_angle, -vhx - 2.6, 3.0, 3.4, 5.5, hull_lift + 1.0, hex_hsla(0x1e293b, 0.96));
+                    }
+
+                    // -------------------------------------------------------------
+                    // US STRYKER M1134 / DRAGOON: Flat-sloped American nose + slat rails
+                    // -------------------------------------------------------------
+                    _ => {
+                        let hull_poly: [(f32, f32); 8] = [
+                            (vhx + 2.0, -vhy + 5.6),
+                            (vhx + 2.0, vhy - 5.6),
+                            (vhx - 5.0, vhy - 2.8),
+                            (-vhx + 1.5, vhy - 2.8),
+                            (-vhx + 0.5, vhy - 4.8),
+                            (-vhx + 0.5, -vhy + 4.8),
+                            (-vhx + 1.5, -vhy + 2.8),
+                            (vhx - 5.0, -vhy + 2.8),
+                        ];
+                        self.fill_rot_poly(window, tank.x, tank.y, tank.hull_angle, &hull_poly, hull_lift, palette.hull_main);
+                        self.stroke_rot_poly(window, tank.x, tank.y, tank.hull_angle, &hull_poly, hull_lift, 1.4, hex_hsla(0x0f172a, 0.92));
+
+                        // Flat wide sloped Stryker front glacis plate
+                        self.fill_rot_rect(window, tank.x, tank.y, tank.hull_angle, vhx - 10.5, -vhy + 5.8, 11.5, vhy * 2.0 - 11.6, hull_lift, palette.hull_top.opacity(0.45));
+
+                        // Left-offset driver hatch & periscope ring + right-front engine louver grille!
+                        let drv = self.w2s_rot(tank.x, tank.y, tank.hull_angle, vhx - 14.5, -8.2, hull_lift);
+                        fill_screen_circle_quad(window, drv.x.into(), drv.y.into(), 4.2 * self.zoom, palette.hull_dark);
+                        stroke_screen_circle_quad(window, drv.x.into(), drv.y.into(), 4.2 * self.zoom, (1.1 * self.zoom).max(0.8), hex_hsla(0x0f172a, 0.85));
+                        self.fill_rot_rect(window, tank.x, tank.y, tank.hull_angle, vhx - 18.5, 2.4, 12.0, 11.2, hull_lift, hex_hsla(0x111827, 0.88));
+                        let mut louv = PathBuilder::stroke(px((1.0 * self.zoom).max(0.7)));
+                        for i in 0..4 {
+                            let lx = vhx - 16.8 + i as f32 * 2.8;
+                            louv.move_to(self.w2s_rot(tank.x, tank.y, tank.hull_angle, lx, 3.0, hull_lift));
+                            louv.line_to(self.w2s_rot(tank.x, tank.y, tank.hull_angle, lx, 13.0, hull_lift));
+                        }
+                        if let Ok(path) = louv.build() {
+                            window.paint_path(path, hex_hsla(0x94a3b8, 0.34));
+                        }
+
+                        // Iconic Stryker side applique / slat rail bars along upper flanks
+                        let mut rail_pb = PathBuilder::stroke(px((1.5 * self.zoom).max(1.0)));
+                        rail_pb.move_to(self.w2s_rot(tank.x, tank.y, tank.hull_angle, -vhx + 3.0, -vhy + 1.8, hull_lift));
+                        rail_pb.line_to(self.w2s_rot(tank.x, tank.y, tank.hull_angle, vhx - 6.0, -vhy + 1.8, hull_lift));
+                        rail_pb.move_to(self.w2s_rot(tank.x, tank.y, tank.hull_angle, -vhx + 3.0, vhy - 1.8, hull_lift));
+                        rail_pb.line_to(self.w2s_rot(tank.x, tank.y, tank.hull_angle, vhx - 6.0, vhy - 1.8, hull_lift));
+                        if let Ok(path) = rail_pb.build() {
+                            window.paint_path(path, hex_hsla(0x64748b, 0.78));
+                        }
+
+                        // Rear roof squad hatches + rear stowage rack
+                        self.fill_rot_rect(window, tank.x, tank.y, tank.hull_angle, -vhx + 6.5, -11.0, 13.5, 22.0, hull_lift, palette.hull_top.opacity(0.32));
+                        self.stroke_rot_rect(window, tank.x, tank.y, tank.hull_angle, -vhx + 6.5, -11.0, 13.5, 22.0, hull_lift, 1.0, hex_hsla(0x0f172a, 0.72));
+                        self.fill_rot_rect(window, tank.x, tank.y, tank.hull_angle, -vhx - 2.2, -11.5, 3.6, 23.0, hull_lift + 0.4, hex_hsla(0x1e293b, 0.92));
+                    }
+                }
+            }
         }
     }
 
@@ -1033,6 +1377,155 @@ impl Canvas25D {
                 fill_screen_circle_quad(window, cmd.x.into(), cmd.y.into(), 5.4 * self.zoom, palette.hull_dark);
                 stroke_screen_circle_quad(window, cmd.x.into(), cmd.y.into(), 5.4 * self.zoom, (1.4 * self.zoom).max(0.9), palette.accent);
                 fill_screen_circle_quad(window, ldr.x.into(), ldr.y.into(), 4.6 * self.zoom, palette.hull_dark);
+            }
+
+            // =====================================================================
+            // 16. LIGHT IFV (TRACKED) TURRET + SIDE-MOUNTED ATGM / TOW LAUNCHER POD!
+            // =====================================================================
+            TankVisualStyle::LightIfvTracked => {
+                // Compact angular IFV autocannon turret
+                let t_poly: [(f32, f32); 8] = [
+                    (15.5, -5.8), (15.5, 5.8), (7.5, 13.0), (-12.5, 12.2),
+                    (-15.5, 8.8), (-15.5, -8.8), (-12.5, -12.2), (7.5, -13.0),
+                ];
+                self.fill_rot_poly(window, tank.x, tank.y, tank.turret_angle, &t_poly, turret_lift, palette.turret);
+                self.stroke_rot_poly(window, tank.x, tank.y, tank.turret_angle, &t_poly, turret_lift, 1.4, hex_hsla(0x0f172a, 0.92));
+
+                // Side-mounted armored ATGM / TOW twin-tube launcher pod (right flank of turret!)
+                let ready = tank.atgm_cooldown <= 0.05;
+                self.fill_rot_rect(
+                    window, tank.x, tank.y, tank.turret_angle,
+                    -6.0, 11.8, 17.5, 7.6,
+                    turret_lift - 1.2,
+                    hex_hsla(0x1e293b, 0.98),
+                );
+                self.stroke_rot_rect(
+                    window, tank.x, tank.y, tank.turret_angle,
+                    -6.0, 11.8, 17.5, 7.6,
+                    turret_lift - 1.2,
+                    1.2,
+                    if ready { hex_hsla(0xf59e0b, 0.95) } else { hex_hsla(0x475569, 0.85) },
+                );
+                // Twin missile tube nose caps (amber glow when ATGM is loaded & ready!)
+                self.fill_rot_rect(
+                    window, tank.x, tank.y, tank.turret_angle,
+                    9.8, 12.8, 2.4, 2.2,
+                    turret_lift - 1.2,
+                    if ready { hex_hsla(0xfbbf24, 1.0) } else { hex_hsla(0x334155, 0.9) },
+                );
+                self.fill_rot_rect(
+                    window, tank.x, tank.y, tank.turret_angle,
+                    9.8, 16.0, 2.4, 2.2,
+                    turret_lift - 1.2,
+                    if ready { hex_hsla(0xfbbf24, 1.0) } else { hex_hsla(0x334155, 0.9) },
+                );
+
+                // Commander optic + hatch
+                let cmd = self.w2s_rot(tank.x, tank.y, tank.turret_angle, -3.5, -4.0, turret_lift);
+                fill_screen_circle_quad(window, cmd.x.into(), cmd.y.into(), 4.2 * self.zoom, palette.hull_dark);
+                stroke_screen_circle_quad(window, cmd.x.into(), cmd.y.into(), 4.2 * self.zoom, (1.2 * self.zoom).max(0.8), palette.accent);
+                let opt = self.w2s_rot(tank.x, tank.y, tank.turret_angle, 5.5, -5.5, turret_lift);
+                fill_screen_circle_quad(window, opt.x.into(), opt.y.into(), 2.8 * self.zoom, hex_hsla(0x0f172a, 0.96));
+                stroke_screen_circle_quad(window, opt.x.into(), opt.y.into(), 2.8 * self.zoom, (0.9 * self.zoom).max(0.7), hex_hsla(0x38bdf8, 0.85));
+            }
+
+            // =====================================================================
+            // 17. LIGHT IFV (8x8 WHEELED) — Distinct Turrets for Pars IV, BTR-90, Stryker!
+            // =====================================================================
+            TankVisualStyle::LightIfvWheeled => {
+                let ready = tank.atgm_cooldown <= 0.05;
+                let pod_trim = if ready {
+                    hex_hsla(0xf59e0b, 0.96)
+                } else {
+                    hex_hsla(0x475569, 0.85)
+                };
+                let tip_col = if ready {
+                    hex_hsla(0xfbbf24, 1.0)
+                } else {
+                    hex_hsla(0x334155, 0.9)
+                };
+
+                match model {
+                    // TR PARS IV 8x8: Faceted FNSS Teber remote turret + side OMTAS ATGM pod
+                    TankModelId::TrParsIv8x8 => {
+                        let t_poly: [(f32, f32); 8] = [
+                            (16.5, -5.2), (16.5, 5.2), (7.0, 12.8), (-11.5, 11.8),
+                            (-16.0, 7.2), (-16.0, -7.2), (-11.5, -11.8), (7.0, -12.8),
+                        ];
+                        self.fill_rot_poly(window, tank.x, tank.y, tank.turret_angle, &t_poly, turret_lift, palette.turret);
+                        self.fill_rot_poly(
+                            window, tank.x, tank.y, tank.turret_angle,
+                            &[(15.5, -4.8), (6.8, -11.8), (-1.0, -10.5), (9.5, -4.4)],
+                            turret_lift, palette.hull_top.opacity(0.55),
+                        );
+                        self.fill_rot_poly(
+                            window, tank.x, tank.y, tank.turret_angle,
+                            &[(15.5, 4.8), (6.8, 11.8), (-1.0, 10.5), (9.5, 4.4)],
+                            turret_lift, palette.hull_top.opacity(0.55),
+                        );
+                        self.stroke_rot_poly(window, tank.x, tank.y, tank.turret_angle, &t_poly, turret_lift, 1.4, hex_hsla(0x0f172a, 0.92));
+
+                        // Armored right-flank twin OMTAS/UMTAS ATGM pod
+                        self.fill_rot_rect(window, tank.x, tank.y, tank.turret_angle, -5.5, 11.4, 17.5, 7.4, turret_lift - 1.2, hex_hsla(0x1e293b, 0.98));
+                        self.stroke_rot_rect(window, tank.x, tank.y, tank.turret_angle, -5.5, 11.4, 17.5, 7.4, turret_lift - 1.2, 1.2, pod_trim);
+                        self.fill_rot_rect(window, tank.x, tank.y, tank.turret_angle, 10.2, 12.4, 2.4, 2.1, turret_lift - 1.2, tip_col);
+                        self.fill_rot_rect(window, tank.x, tank.y, tank.turret_angle, 10.2, 15.6, 2.4, 2.1, turret_lift - 1.2, tip_col);
+
+                        // Modern independent thermal mast + remote sensor dome
+                        let mast = self.w2s_rot(tank.x, tank.y, tank.turret_angle, -4.0, -4.2, turret_lift);
+                        fill_screen_circle_quad(window, mast.x.into(), mast.y.into(), 3.6 * self.zoom, hex_hsla(0x0f172a, 0.96));
+                        stroke_screen_circle_quad(window, mast.x.into(), mast.y.into(), 3.6 * self.zoom, (1.1 * self.zoom).max(0.8), hex_hsla(0x38bdf8, 0.85));
+                    }
+
+                    // RU BTR-90: Compact Russian Berezhok turret + TWIN Kornet ATGM launchers (both sides!)
+                    TankModelId::RuBtr90 => {
+                        let t_poly: [(f32, f32); 10] = [
+                            (14.5, -5.0), (14.5, 5.0), (9.0, 11.5), (0.0, 12.4), (-10.5, 10.5),
+                            (-14.2, 5.5), (-14.2, -5.5), (-10.5, -10.5), (0.0, -12.4), (9.0, -11.5),
+                        ];
+                        self.fill_rot_poly(window, tank.x, tank.y, tank.turret_angle, &t_poly, turret_lift, palette.turret);
+                        self.stroke_rot_poly(window, tank.x, tank.y, tank.turret_angle, &t_poly, turret_lift, 1.4, hex_hsla(0x0f172a, 0.92));
+
+                        // Signature Berezhok TWIN Kornet ATGM pods (2 tubes on left + 2 tubes on right!)
+                        for &py in &[-17.2, 11.2] {
+                            self.fill_rot_rect(window, tank.x, tank.y, tank.turret_angle, -7.0, py, 16.5, 6.0, turret_lift - 1.2, hex_hsla(0x1e293b, 0.98));
+                            self.stroke_rot_rect(window, tank.x, tank.y, tank.turret_angle, -7.0, py, 16.5, 6.0, turret_lift - 1.2, 1.1, pod_trim);
+                            self.fill_rot_rect(window, tank.x, tank.y, tank.turret_angle, 7.8, py + 0.8, 2.2, 1.8, turret_lift - 1.2, tip_col);
+                            self.fill_rot_rect(window, tank.x, tank.y, tank.turret_angle, 7.8, py + 3.4, 2.2, 1.8, turret_lift - 1.2, tip_col);
+                        }
+
+                        // Twin compact hatches + panoramic sight
+                        let cmd = self.w2s_rot(tank.x, tank.y, tank.turret_angle, -4.5, 3.8, turret_lift);
+                        let gnr = self.w2s_rot(tank.x, tank.y, tank.turret_angle, -4.5, -3.8, turret_lift);
+                        fill_screen_circle_quad(window, cmd.x.into(), cmd.y.into(), 3.6 * self.zoom, palette.hull_dark);
+                        stroke_screen_circle_quad(window, cmd.x.into(), cmd.y.into(), 3.6 * self.zoom, (1.1 * self.zoom).max(0.8), palette.accent);
+                        fill_screen_circle_quad(window, gnr.x.into(), gnr.y.into(), 3.4 * self.zoom, palette.hull_dark);
+                    }
+
+                    // US STRYKER M1134 / DRAGOON: Compact station + elevated TOW-2 hammerhead mast/pod!
+                    _ => {
+                        let t_poly: [(f32, f32); 8] = [
+                            (13.5, -5.6), (13.5, 5.6), (6.0, 11.2), (-11.0, 11.2),
+                            (-13.8, 7.6), (-13.8, -7.6), (-11.0, -11.2), (6.0, -11.2),
+                        ];
+                        self.fill_rot_poly(window, tank.x, tank.y, tank.turret_angle, &t_poly, turret_lift, palette.turret);
+                        self.stroke_rot_poly(window, tank.x, tank.y, tank.turret_angle, &t_poly, turret_lift, 1.4, hex_hsla(0x0f172a, 0.92));
+
+                        // Unmistakable Stryker M1134 elevated TOW-2 twin-tube hammerhead mast/pod!
+                        // Central armored elevation pedestal mast
+                        self.fill_rot_rect(window, tank.x, tank.y, tank.turret_angle, -5.5, -3.6, 8.5, 7.2, turret_lift - 1.6, palette.hull_dark);
+                        self.stroke_rot_rect(window, tank.x, tank.y, tank.turret_angle, -5.5, -3.6, 8.5, 7.2, turret_lift - 1.6, 1.0, hex_hsla(0x0f172a, 0.9));
+                        // Elevated twin-tube hammerhead TOW-2 armored launcher box (right side of mast)
+                        self.fill_rot_rect(window, tank.x, tank.y, tank.turret_angle, -8.5, 4.2, 21.5, 9.2, turret_lift - 3.0, hex_hsla(0x1e293b, 0.99));
+                        self.stroke_rot_rect(window, tank.x, tank.y, tank.turret_angle, -8.5, 4.2, 21.5, 9.2, turret_lift - 3.0, 1.3, pod_trim);
+                        // Twin protruding TOW-2 launch tubes
+                        self.fill_rot_rect(window, tank.x, tank.y, tank.turret_angle, 11.0, 5.2, 3.6, 2.8, turret_lift - 3.0, tip_col);
+                        self.fill_rot_rect(window, tank.x, tank.y, tank.turret_angle, 11.0, 9.6, 3.6, 2.8, turret_lift - 3.0, tip_col);
+                        // Armored ITAS thermal targeting pod on left side of hammerhead mast
+                        self.fill_rot_rect(window, tank.x, tank.y, tank.turret_angle, -3.5, -11.8, 12.5, 6.2, turret_lift - 2.6, hex_hsla(0x0f172a, 0.96));
+                        self.stroke_rot_rect(window, tank.x, tank.y, tank.turret_angle, -3.5, -11.8, 12.5, 6.2, turret_lift - 2.6, 1.0, hex_hsla(0x38bdf8, 0.8));
+                    }
+                }
             }
         }
     }
